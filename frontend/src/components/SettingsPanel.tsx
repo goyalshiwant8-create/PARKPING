@@ -1,0 +1,426 @@
+import { useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import {
+  Bell,
+  CheckCircle2,
+  Copy,
+  ExternalLink,
+  Key,
+  Link2,
+  LogOut,
+  Mail,
+  MessageCircle,
+  Send,
+  ShieldCheck,
+  Smartphone,
+  User,
+} from 'lucide-react';
+import type { TelegramLinkCodeResponse } from '../lib/types';
+import type { UpdatePreferencesInput } from '../lib/api';
+import { api, errorMessage } from '../lib/api';
+import { copyText, formatDate, formatDateTime } from '../lib/format';
+import { useAuth } from '../context/AuthContext';
+import { useToast } from '../context/ToastContext';
+import {
+  Badge,
+  Button,
+  ConfirmDialog,
+  Field,
+  TextInput,
+  Toggle,
+} from './ui';
+
+export function SettingsPanel() {
+  const { user, updateUser, signOut } = useAuth();
+  const { toast } = useToast();
+  const navigate = useNavigate();
+
+  const [name, setName] = useState('');
+  const [email, setEmail] = useState('');
+  const [telegramChatId, setTelegramChatId] = useState('');
+  const [notifyTelegram, setNotifyTelegram] = useState(false);
+  const [notifyEmail, setNotifyEmail] = useState(false);
+  const [notifyInApp, setNotifyInApp] = useState(true);
+
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  const [linkCode, setLinkCode] = useState<TelegramLinkCodeResponse | null>(null);
+  const [linking, setLinking] = useState(false);
+  const [linkError, setLinkError] = useState<string | null>(null);
+
+  const [logoutOpen, setLogoutOpen] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
+
+  useEffect(() => {
+    if (!user) return;
+    setName(user.name);
+    setEmail(user.email ?? '');
+    setTelegramChatId('');
+    setNotifyTelegram(user.notifyTelegram);
+    setNotifyEmail(user.notifyEmail);
+    setNotifyInApp(user.notifyInApp);
+  }, [user]);
+
+  const handleSave = async () => {
+    if (!name.trim() || name.trim().length < 2) {
+      setFormError('Your name needs at least 2 characters.');
+      return;
+    }
+
+    const trimmedEmail = email.trim();
+    if (trimmedEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+      setFormError('Enter a valid email address, or leave it blank.');
+      return;
+    }
+
+    const trimmedTelegramChatId = telegramChatId.trim();
+    if (trimmedTelegramChatId && !/^-?\d{4,20}$/.test(trimmedTelegramChatId)) {
+      setFormError('Telegram Chat ID must be numeric (4–20 digits).');
+      return;
+    }
+
+    const payload: UpdatePreferencesInput = {
+      name: name.trim(),
+      notifyTelegram,
+      notifyEmail,
+      notifyInApp,
+    };
+    if (trimmedEmail) payload.email = trimmedEmail;
+    else if (user?.email) payload.email = null;
+    if (trimmedTelegramChatId) payload.telegramChatId = trimmedTelegramChatId;
+
+    setSaving(true);
+    setFormError(null);
+    try {
+      const response = await api.updatePreferences(payload);
+      updateUser(response.user);
+      setTelegramChatId('');
+      toast('Notification preferences saved.', 'success');
+    } catch (error) {
+      setFormError(errorMessage(error, 'Could not save your preferences.'));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleGenerateLinkCode = async () => {
+    setLinking(true);
+    setLinkError(null);
+    try {
+      const response = await api.telegramLinkCode();
+      setLinkCode(response);
+      toast('Telegram link code generated.', 'success');
+    } catch (error) {
+      setLinkError(errorMessage(error, 'Could not generate a Telegram link code.'));
+    } finally {
+      setLinking(false);
+    }
+  };
+
+  const handleCopyCode = async () => {
+    if (!linkCode) return;
+    const copied = await copyText(linkCode.linkCode);
+    toast(copied ? 'Link code copied.' : 'Could not copy the code.', copied ? 'success' : 'error');
+  };
+
+  const handleLogout = async () => {
+    setLoggingOut(true);
+    await signOut();
+    setLoggingOut(false);
+    setLogoutOpen(false);
+    navigate('/');
+  };
+
+  if (!user) {
+    return (
+      <div className="rounded-3xl border border-ink/10 bg-white p-8 text-center">
+        <p className="text-sm font-medium text-ink-muted">
+          We could not load your profile. Please refresh the page or log in again.
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="grid gap-5 lg:grid-cols-[minmax(0,1.2fr)_minmax(300px,0.8fr)]">
+      <div className="space-y-5">
+        <section className="rounded-3xl border border-ink/10 bg-white p-5 shadow-card sm:p-6">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h2 className="font-display text-lg font-bold text-ink">Profile & notifications</h2>
+              <p className="mt-1 text-xs leading-5 text-ink-muted">
+                These details stay private. They are never shown on your QR or scan page.
+              </p>
+            </div>
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-mint-100 text-pine">
+              <Bell className="h-5 w-5" aria-hidden="true" />
+            </div>
+          </div>
+
+          <div className="mt-5 grid gap-4 sm:grid-cols-2">
+            <Field label="Your name" htmlFor="settings-name">
+              <TextInput
+                id="settings-name"
+                value={name}
+                onChange={(event) => setName(event.target.value)}
+                maxLength={80}
+                autoComplete="name"
+              />
+            </Field>
+            <Field
+              label="Email"
+              htmlFor="settings-email"
+              optional
+              hint="Used for email alerts, never shown publicly."
+            >
+              <TextInput
+                id="settings-email"
+                type="email"
+                value={email}
+                onChange={(event) => setEmail(event.target.value)}
+                placeholder="you@example.com"
+                autoComplete="email"
+              />
+            </Field>
+          </div>
+
+          <div className="mt-5 space-y-4 rounded-2xl border border-ink/10 bg-cream p-4">
+            <p className="text-[11px] font-bold uppercase tracking-[0.16em] text-ink-muted">
+              Alert channels
+            </p>
+            <Toggle
+              checked={notifyInApp}
+              onChange={setNotifyInApp}
+              label="In-app inbox"
+              description="Always the safest fallback. Your alerts appear in this dashboard."
+            />
+            <div className="h-px bg-ink/[0.07]" />
+            <Toggle
+              checked={notifyTelegram}
+              onChange={setNotifyTelegram}
+              label="Telegram alerts"
+              description={
+                user.telegramLinked
+                  ? 'Your Telegram is linked. Quick replies can be sent straight from the notification.'
+                  : 'Link Telegram below first. You can still turn this on and link afterwards.'
+              }
+            />
+            <div className="h-px bg-ink/[0.07]" />
+            <Toggle
+              checked={notifyEmail}
+              onChange={setNotifyEmail}
+              label="Email alerts"
+              description={
+                email.trim()
+                  ? 'We will email you when someone scans your QR.'
+                  : 'Add an email above to receive email alerts.'
+              }
+            />
+          </div>
+
+          {formError ? (
+            <div className="mt-4 rounded-2xl border border-coral/20 bg-coral-soft px-4 py-3 text-sm font-medium text-[#A83A24]">
+              {formError}
+            </div>
+          ) : null}
+
+          <div className="mt-5 flex items-center justify-between gap-3">
+            <p className="flex items-center gap-1.5 text-[11px] font-medium text-ink-muted">
+              <ShieldCheck className="h-3.5 w-3.5 text-pine" aria-hidden="true" />
+              Private contact details
+            </p>
+            <Button onClick={handleSave} loading={saving}>
+              Save preferences
+            </Button>
+          </div>
+        </section>
+
+        <section className="rounded-3xl border border-ink/10 bg-white p-5 shadow-card sm:p-6">
+          <div className="flex items-start gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-sky-soft text-[#245E76]">
+              <Send className="h-5 w-5" aria-hidden="true" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="font-display text-lg font-bold text-ink">Telegram quick replies</h2>
+                {user.telegramLinked ? (
+                  <Badge tone="success" dot>
+                    Linked
+                  </Badge>
+                ) : (
+                  <Badge tone="neutral">Not linked</Badge>
+                )}
+              </div>
+              <p className="mt-1 text-xs leading-5 text-ink-muted">
+                Get a private Telegram message when your car is pinged. Reply to the scanner in one
+                tap without sharing your phone number.
+              </p>
+
+              {linkCode ? (
+                <div className="mt-4 rounded-2xl border border-pine/15 bg-mint-50 p-4">
+                  <p className="text-[11px] font-bold uppercase tracking-[0.16em] text-pine">
+                    Your link code
+                  </p>
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <span className="rounded-xl border border-pine/20 bg-white px-4 py-2 font-mono text-lg font-bold tracking-[0.16em] text-ink">
+                      {linkCode.linkCode}
+                    </span>
+                    <Button variant="secondary" size="sm" leftIcon={Copy} onClick={handleCopyCode}>
+                      Copy
+                    </Button>
+                    {linkCode.deepLinkUrl ? (
+                      <a
+                        href={linkCode.deepLinkUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex h-9 items-center gap-2 rounded-full bg-pine px-3.5 text-xs font-semibold text-cream transition hover:bg-pine-dark"
+                      >
+                        Open Telegram
+                        <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                      </a>
+                    ) : null}
+                  </div>
+                  <p className="mt-2 text-[11px] leading-5 text-ink-muted">
+                    {linkCode.botUsername
+                      ? `Send this code to @${linkCode.botUsername.replace(/^@/, '')}. `
+                      : 'Send this code to the ParkPing Telegram bot. '}
+                    Expires {formatDateTime(linkCode.expiresAt)}.
+                  </p>
+                </div>
+              ) : null}
+
+              {linkError ? (
+                <p className="mt-3 text-xs font-medium text-coral">{linkError}</p>
+              ) : null}
+
+              <div className="mt-4 flex flex-wrap items-center gap-2">
+                <Button
+                  variant={user.telegramLinked ? 'secondary' : 'primary'}
+                  size="sm"
+                  leftIcon={Link2}
+                  loading={linking}
+                  onClick={handleGenerateLinkCode}
+                >
+                  {user.telegramLinked ? 'Generate a new link code' : 'Link Telegram'}
+                </Button>
+                <span className="text-[11px] text-ink-muted">
+                  Codes expire quickly for your security.
+                </span>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <div className="space-y-5">
+        <section className="rounded-3xl border border-ink/10 bg-white p-5 shadow-card">
+          <h2 className="font-display text-lg font-bold text-ink">Account</h2>
+          <dl className="mt-4 space-y-4">
+            <div className="flex items-center gap-3">
+              <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-cream text-ink-muted">
+                <User className="h-4 w-4" aria-hidden="true" />
+              </div>
+              <div className="min-w-0">
+                <dt className="text-[10px] font-bold uppercase tracking-[0.14em] text-ink-muted">
+                  Name
+                </dt>
+                <dd className="truncate text-sm font-semibold text-ink">{user.name}</dd>
+              </div>
+            </div>
+            <div className="flex items-center gap-3">
+              <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-cream text-ink-muted">
+                <Smartphone className="h-4 w-4" aria-hidden="true" />
+              </div>
+              <div className="min-w-0">
+                <dt className="text-[10px] font-bold uppercase tracking-[0.14em] text-ink-muted">
+                  Mobile
+                </dt>
+                <dd className="truncate font-mono text-sm font-semibold text-ink">{user.phone}</dd>
+              </div>
+            </div>
+            <div className="flex items-center gap-3">
+              <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-cream text-ink-muted">
+                <Mail className="h-4 w-4" aria-hidden="true" />
+              </div>
+              <div className="min-w-0">
+                <dt className="text-[10px] font-bold uppercase tracking-[0.14em] text-ink-muted">
+                  Email
+                </dt>
+                <dd className="truncate text-sm font-semibold text-ink">
+                  {user.email || 'Not added'}
+                </dd>
+              </div>
+            </div>
+            <div className="flex items-center gap-3">
+              <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-cream text-ink-muted">
+                <Key className="h-4 w-4" aria-hidden="true" />
+              </div>
+              <div className="min-w-0">
+                <dt className="text-[10px] font-bold uppercase tracking-[0.14em] text-ink-muted">
+                  Member since
+                </dt>
+                <dd className="truncate text-sm font-semibold text-ink">
+                  {formatDate(user.createdAt)}
+                </dd>
+              </div>
+            </div>
+          </dl>
+
+          <div className="mt-5 rounded-2xl bg-cream p-3.5">
+            <p className="flex items-center gap-1.5 text-[11px] font-bold text-pine">
+              <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+              Your number is never public
+            </p>
+            <p className="mt-1 text-[11px] leading-5 text-ink-muted">
+              Not on the QR card, not on the scan page, not in any scanner-facing response.
+            </p>
+          </div>
+
+          <Button
+            variant="ghost"
+            fullWidth
+            leftIcon={LogOut}
+            className="mt-4 text-coral hover:bg-coral-soft"
+            onClick={() => setLogoutOpen(true)}
+          >
+            Log out
+          </Button>
+        </section>
+
+        <section className="rounded-3xl border border-pine/15 bg-mint-50 p-5">
+          <div className="flex items-center gap-2">
+            <MessageCircle className="h-4 w-4 text-pine" aria-hidden="true" />
+            <h2 className="text-sm font-bold text-ink">How replies reach you</h2>
+          </div>
+          <ul className="mt-3 space-y-2.5 text-xs leading-5 text-ink-muted">
+            <li className="flex gap-2">
+              <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-pine" aria-hidden="true" />
+              In-app alerts always work, even if Telegram or email is offline.
+            </li>
+            <li className="flex gap-2">
+              <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-pine" aria-hidden="true" />
+              Notification links contain a secret reply token, not your account password.
+            </li>
+            <li className="flex gap-2">
+              <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-pine" aria-hidden="true" />
+              You can pause any QR instantly from the Vehicles tab.
+            </li>
+          </ul>
+        </section>
+      </div>
+
+      <ConfirmDialog
+        open={logoutOpen}
+        onClose={() => setLogoutOpen(false)}
+        onConfirm={handleLogout}
+        title="Log out of ParkPing?"
+        description="Your vehicles and QR stickers stay active. You will need your mobile number and password to sign back in."
+        confirmLabel="Log out"
+        cancelLabel="Stay logged in"
+        tone="danger"
+        loading={loggingOut}
+      />
+    </div>
+  );
+}

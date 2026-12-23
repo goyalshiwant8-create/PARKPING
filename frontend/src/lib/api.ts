@@ -1,0 +1,379 @@
+import type {
+  ApiErrorResponse,
+  AuthSuccessResponse,
+  CreateScanAlertRequest,
+  CreateScanAlertResponse,
+  OnboardingResponse,
+  OwnerAlertItem,
+  OwnerAlertReplyPreview,
+  OwnerProfile,
+  OwnerVehicle,
+  PublicAlertStatus,
+  PublicScanVehicle,
+  ReplyToAlertRequest,
+  TelegramLinkCodeResponse,
+  VehicleQrPayload,
+  VehicleType,
+} from './types';
+
+export const TOKEN_KEY = 'parkping_token';
+const USER_KEY = 'parkping_user';
+const API_BASE = (import.meta.env.VITE_API_URL?.trim() || '').replace(/\/+$/, '');
+
+export function apiUrl(path: string): string {
+  if (!API_BASE || /^https?:\/\//i.test(path)) return path;
+  return `${API_BASE}${path.startsWith('/') ? path : `/${path}`}`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Token + cached profile                                              */
+/* ------------------------------------------------------------------ */
+
+export function getStoredToken(): string | null {
+  try {
+    return window.localStorage.getItem(TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredToken(token: string | null): void {
+  try {
+    if (token) window.localStorage.setItem(TOKEN_KEY, token);
+    else window.localStorage.removeItem(TOKEN_KEY);
+  } catch {
+    /* Storage can be unavailable in private modes — the cookie session still works. */
+  }
+}
+
+export function getStoredUser(): OwnerProfile | null {
+  try {
+    const raw = window.localStorage.getItem(USER_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as OwnerProfile;
+    return parsed && typeof parsed.id === 'string' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredUser(user: OwnerProfile | null): void {
+  try {
+    if (user) window.localStorage.setItem(USER_KEY, JSON.stringify(user));
+    else window.localStorage.removeItem(USER_KEY);
+  } catch {
+    /* noop */
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Errors                                                              */
+/* ------------------------------------------------------------------ */
+
+function extractRetryAfter(details: unknown): number | undefined {
+  if (!details || typeof details !== 'object') return undefined;
+  const record = details as Record<string, unknown>;
+  const raw =
+    record.retryAfterSeconds ?? record.retryAfter ?? record.retry_after_seconds ?? record.retry_after;
+  if (typeof raw === 'number' && Number.isFinite(raw)) return Math.max(0, Math.ceil(raw));
+  if (typeof raw === 'string') {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed)) return Math.max(0, Math.ceil(parsed));
+  }
+  return undefined;
+}
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly details?: unknown;
+  readonly retryAfterSeconds?: number;
+
+  constructor(status: number, code: string, message: string, details?: unknown) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+    this.details = details;
+    this.retryAfterSeconds = extractRetryAfter(details);
+  }
+}
+
+export function isApiError(error: unknown): error is ApiError {
+  return error instanceof ApiError;
+}
+
+export function errorMessage(error: unknown, fallback = 'Something went wrong. Please try again.'): string {
+  if (error instanceof ApiError) {
+    if (error.code === 'NETWORK_ERROR') {
+      return 'Could not reach the ParkPing server. Check your connection and try again.';
+    }
+    return error.message || fallback;
+  }
+  if (error instanceof Error && error.message) return error.message;
+  return fallback;
+}
+
+/* ------------------------------------------------------------------ */
+/* Core fetch                                                          */
+/* ------------------------------------------------------------------ */
+
+type RequestOptions = Omit<RequestInit, 'headers'> & {
+  headers?: HeadersInit;
+  /** Attach the Bearer token when one is stored. Defaults to true. */
+  auth?: boolean;
+};
+
+async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const { auth = true, headers: providedHeaders, ...init } = options;
+  const headers = new Headers(providedHeaders);
+
+  if (!headers.has('Accept')) headers.set('Accept', 'application/json');
+
+  const isFormData = typeof FormData !== 'undefined' && init.body instanceof FormData;
+  if (init.body && !isFormData && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+
+  if (auth) {
+    const token = getStoredToken();
+    if (token) headers.set('Authorization', `Bearer ${token}`);
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(apiUrl(path), {
+      ...init,
+      headers,
+      credentials: 'include',
+    });
+  } catch {
+    throw new ApiError(
+      0,
+      'NETWORK_ERROR',
+      'Could not reach the ParkPing server. Check your connection and try again.',
+    );
+  }
+
+  const text = await response.text();
+  let payload: unknown = null;
+  if (text) {
+    try {
+      payload = JSON.parse(text) as unknown;
+    } catch {
+      payload = text;
+    }
+  }
+
+  if (!response.ok) {
+    const errorBody = (payload as ApiErrorResponse | null)?.error;
+    throw new ApiError(
+      response.status,
+      errorBody?.code ?? `HTTP_${response.status}`,
+      errorBody?.message ?? `Request failed with status ${response.status}.`,
+      errorBody?.details,
+    );
+  }
+
+  return payload as T;
+}
+
+/* ------------------------------------------------------------------ */
+/* Request/response helpers (field names mirror the locked contract)   */
+/* ------------------------------------------------------------------ */
+
+export interface LoginInput {
+  phone: string;
+  password: string;
+}
+
+export interface RegisterInput {
+  name: string;
+  phone: string;
+  password: string;
+  email?: string;
+  telegramChatId?: string;
+}
+
+export interface UpdatePreferencesInput {
+  name?: string;
+  email?: string | null;
+  telegramChatId?: string | null;
+  notifyTelegram?: boolean;
+  notifyEmail?: boolean;
+  notifyInApp?: boolean;
+}
+
+export interface CreateVehicleInput {
+  plateNumber: string;
+  vehicleType: VehicleType;
+  vehicleLabel: string;
+  showOwnerFirstName?: boolean;
+  showFullPlate?: boolean;
+}
+
+export interface UpdateVehicleInput {
+  plateNumber?: string;
+  vehicleType?: VehicleType;
+  vehicleLabel?: string;
+  showOwnerFirstName?: boolean;
+  showFullPlate?: boolean;
+  isActive?: boolean;
+  pausedMessage?: string | null;
+}
+
+function appendBoolean(form: FormData, key: string, value: boolean | undefined): void {
+  if (typeof value === 'boolean') form.append(key, value ? 'true' : 'false');
+}
+
+/* ------------------------------------------------------------------ */
+/* API surface                                                         */
+/* ------------------------------------------------------------------ */
+
+export const api = {
+  /* Health */
+  health: () =>
+    request<{ ok: boolean; service: string; timestamp: string }>('/api/health', { auth: false }),
+
+  /* Onboarding + auth */
+  onboarding: (form: FormData) =>
+    request<OnboardingResponse>('/api/onboarding', {
+      method: 'POST',
+      body: form,
+      auth: false,
+    }),
+
+  register: (input: RegisterInput) =>
+    request<AuthSuccessResponse>('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(input),
+      auth: false,
+    }),
+
+  login: (input: LoginInput) =>
+    request<AuthSuccessResponse>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(input),
+      auth: false,
+    }),
+
+  firebaseLogin: (idToken: string) =>
+    request<AuthSuccessResponse>('/api/auth/firebase-login', {
+      method: 'POST',
+      body: JSON.stringify({ idToken }),
+      auth: false,
+    }),
+
+  logout: () => request<{ ok: true }>('/api/auth/logout', { method: 'POST' }),
+
+  me: () => request<{ user: OwnerProfile }>('/api/auth/me'),
+
+  updatePreferences: (input: UpdatePreferencesInput) =>
+    request<{ user: OwnerProfile }>('/api/auth/preferences', {
+      method: 'PATCH',
+      body: JSON.stringify(input),
+    }),
+
+  telegramLinkCode: () =>
+    request<TelegramLinkCodeResponse>('/api/auth/telegram/link-code', { method: 'POST' }),
+
+  /* Vehicles */
+  getVehicles: () => request<{ vehicles: OwnerVehicle[] }>('/api/vehicles'),
+
+  getVehicle: (id: string) =>
+    request<{ vehicle: OwnerVehicle }>(`/api/vehicles/${encodeURIComponent(id)}`),
+
+  createVehicle: (input: CreateVehicleInput, photo?: File | null) => {
+    const form = new FormData();
+    form.append('plateNumber', input.plateNumber);
+    form.append('vehicleType', input.vehicleType);
+    form.append('vehicleLabel', input.vehicleLabel);
+    appendBoolean(form, 'showOwnerFirstName', input.showOwnerFirstName);
+    appendBoolean(form, 'showFullPlate', input.showFullPlate);
+    if (photo) form.append('photo', photo);
+    return request<{ vehicle: OwnerVehicle }>('/api/vehicles', { method: 'POST', body: form });
+  },
+
+  updateVehicle: (id: string, input: UpdateVehicleInput) =>
+    request<{ vehicle: OwnerVehicle }>(`/api/vehicles/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(input),
+    }),
+
+  uploadVehiclePhoto: (id: string, photo: File) => {
+    const form = new FormData();
+    form.append('photo', photo);
+    return request<{ vehicle: OwnerVehicle }>(
+      `/api/vehicles/${encodeURIComponent(id)}/photo`,
+      { method: 'POST', body: form },
+    );
+  },
+
+  deleteVehiclePhoto: (id: string) =>
+    request<{ vehicle: OwnerVehicle }>(
+      `/api/vehicles/${encodeURIComponent(id)}/photo`,
+      { method: 'DELETE' },
+    ),
+
+  regenerateVehicleQr: (id: string) =>
+    request<{ vehicle: OwnerVehicle }>(
+      `/api/vehicles/${encodeURIComponent(id)}/regenerate-qr`,
+      { method: 'POST' },
+    ),
+
+  deleteVehicle: (id: string) =>
+    request<{ ok: true }>(`/api/vehicles/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  getVehicleQr: (id: string, origin: string) => {
+    const query = new URLSearchParams({ origin, format: 'json' });
+    return request<VehicleQrPayload>(
+      `/api/vehicles/${encodeURIComponent(id)}/qr?${query.toString()}`,
+    );
+  },
+
+  /* Public scan flow — deliberately sent without the owner Bearer token. */
+  getScanVehicle: (token: string) =>
+    request<PublicScanVehicle>(`/api/scan/${encodeURIComponent(token)}`, { auth: false }),
+
+  createScanAlert: (token: string, input: CreateScanAlertRequest) =>
+    request<CreateScanAlertResponse>(`/api/scan/${encodeURIComponent(token)}/alert`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+      auth: false,
+    }),
+
+  getScanAlertStatus: (token: string, alertId: string, viewToken: string) => {
+    const query = new URLSearchParams({ viewToken });
+    return request<PublicAlertStatus>(
+      `/api/scan/${encodeURIComponent(token)}/alerts/${encodeURIComponent(alertId)}?${query.toString()}`,
+      { auth: false },
+    );
+  },
+
+  /* Owner alerts + two-way replies */
+  getAlerts: (params: { vehicleId?: string; unreadOnly?: boolean } = {}) => {
+    const query = new URLSearchParams();
+    if (params.vehicleId) query.set('vehicleId', params.vehicleId);
+    if (params.unreadOnly) query.set('unreadOnly', 'true');
+    const suffix = query.toString() ? `?${query.toString()}` : '';
+    return request<{ alerts: OwnerAlertItem[] }>(`/api/alerts${suffix}`);
+  },
+
+  getReplyPreview: (replyToken: string) => {
+    const query = new URLSearchParams({ replyToken });
+    return request<{ alert: OwnerAlertReplyPreview }>(
+      `/api/alerts/reply-preview?${query.toString()}`,
+      { auth: false },
+    );
+  },
+
+  replyToAlert: (alertId: string, input: ReplyToAlertRequest, useAuth = true) =>
+    request<{ alert: OwnerAlertItem }>(
+      `/api/alerts/${encodeURIComponent(alertId)}/reply`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+        auth: useAuth,
+      },
+    ),
+};
