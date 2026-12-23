@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import { Camera, ImagePlus, Lock, ShieldCheck, Trash2 } from 'lucide-react';
 import type { OwnerVehicle, VehicleType } from '../lib/types';
-import { api, errorMessage } from '../lib/api';
+import { api, assetUrl, errorMessage } from '../lib/api';
 import { formatPlateInput, previewMaskedPlate } from '../lib/format';
 import { VEHICLE_TYPES } from '../lib/constants';
 import { cn } from '../lib/cn';
@@ -80,7 +80,9 @@ export function VehicleFormModal({
     return () => URL.revokeObjectURL(photoPreview);
   }, [photoPreview]);
 
-  const currentPhoto = !removePhoto ? photoPreview ?? vehicle?.photoUrl ?? null : null;
+  const currentPhoto = !removePhoto
+    ? photoPreview ?? (vehicle?.photoUrl ? assetUrl(vehicle.photoUrl) : null)
+    : null;
   const editing = mode === 'edit' && Boolean(vehicle);
 
   const handlePhotoPick = (event: ChangeEvent<HTMLInputElement>) => {
@@ -201,6 +203,7 @@ export function VehicleFormModal({
       }
       size="lg"
       closeOnBackdrop={!saving}
+      closeOnEscape={!saving}
       footer={
         <div className="flex flex-col-reverse gap-2 sm:flex-row sm:items-center sm:justify-between">
           <p className="hidden items-center gap-1.5 text-[11px] font-medium text-ink-muted sm:flex">
@@ -281,7 +284,7 @@ export function VehicleFormModal({
             <div className="relative aspect-[4/3] w-full shrink-0 overflow-hidden rounded-xl bg-cream-dark sm:w-40">
               {currentPhoto ? (
                 <img
-                  src={currentPhoto}
+                  src={assetUrl(currentPhoto)}
                   alt="Vehicle preview"
                   className="h-full w-full object-cover"
                 />

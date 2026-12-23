@@ -17,7 +17,12 @@ import {
   verifyPassword,
 } from '../utils/crypto.js';
 import { SlidingWindowRateLimiter } from '../utils/rateLimit.js';
+import { asyncHandler } from '../utils/asyncHandler.js';
 import { verifyFirebaseIdToken } from '../services/firebase.js';
+import {
+  processTelegramUpdate,
+  resolveTelegramBotUsername,
+} from '../services/telegram.js';
 import {
   firebaseLoginSchema,
   loginSchema,
@@ -25,13 +30,26 @@ import {
   updatePreferencesSchema,
 } from '../utils/validate.js';
 
-export function sessionCookieOptions(): CookieOptions {
+export function sessionCookieOptions(secure = false): CookieOptions {
   return {
     httpOnly: true,
     sameSite: 'lax',
+    secure,
     path: '/',
     maxAge: 1000 * 60 * 60 * 24 * 30,
   };
+}
+
+function safeStringEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function normalizeEmail(email: string | null | undefined): string | null {
+  const cleaned = email?.trim().toLowerCase();
+  return cleaned || null;
 }
 
 export function createUserInDb(
@@ -62,24 +80,49 @@ export function createUserInDb(
     );
   }
 
+  // Emails are stored normalized so Firebase email-link login is deterministic.
+  const normalizedEmail = normalizeEmail(input.email);
+  if (normalizedEmail) {
+    const existingEmail = db
+      .prepare('SELECT id FROM users WHERE LOWER(email) = ? LIMIT 1')
+      .get(normalizedEmail) as { id: string } | undefined;
+    if (existingEmail) {
+      throw Object.assign(
+        new Error('An account with this email already exists'),
+        { code: 'EMAIL_ALREADY_EXISTS', status: 409 }
+      );
+    }
+  }
+
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
   const passwordHash = hashPassword(input.password);
 
-  db.prepare(
-    `INSERT INTO users (
-      id, name, phone, email, password_hash, telegram_chat_id,
-      notify_telegram, notify_email, notify_in_app, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, 1, 1, 1, ?)`
-  ).run(
-    id,
-    input.name.trim(),
-    normalizedPhone,
-    input.email ?? null,
-    passwordHash,
-    input.telegramChatId ?? null,
-    now
-  );
+  try {
+    db.prepare(
+      `INSERT INTO users (
+        id, name, phone, email, password_hash, telegram_chat_id,
+        notify_telegram, notify_email, notify_in_app, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 1, 1, 1, ?)`
+    ).run(
+      id,
+      input.name.trim(),
+      normalizedPhone,
+      normalizedEmail,
+      passwordHash,
+      input.telegramChatId ?? null,
+      now
+    );
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (message.includes('UNIQUE constraint failed: users.phone')) {
+      throw Object.assign(
+        new Error('An account with this mobile number already exists'),
+        { code: 'PHONE_ALREADY_EXISTS', status: 409 }
+      );
+    }
+    throw err;
+  }
 
   return db.prepare('SELECT * FROM users WHERE id = ?').get(id) as unknown as UserRow;
 }
@@ -122,7 +165,7 @@ export function createAuthRouter(
     try {
       const userRow = createUserInDb(db, parsed.data);
       const token = signSessionToken(userRow.id, config.sessionSecret);
-      res.cookie(SESSION_COOKIE_NAME, token, sessionCookieOptions());
+      res.cookie(SESSION_COOKIE_NAME, token, sessionCookieOptions(config.cookieSecure));
       res.status(201).json({
         token,
         user: toOwnerProfile(userRow),
@@ -185,90 +228,105 @@ export function createAuthRouter(
     }
 
     const token = signSessionToken(userRow.id, config.sessionSecret);
-    res.cookie(SESSION_COOKIE_NAME, token, sessionCookieOptions());
+    res.cookie(SESSION_COOKIE_NAME, token, sessionCookieOptions(config.cookieSecure));
     res.status(200).json({
       token,
       user: toOwnerProfile(userRow),
     });
   });
 
-  router.post('/firebase-login', async (req: Request, res: Response) => {
-    const clientIp = req.ip || 'unknown';
-    const limit = authLimiter.consume(`firebase-login:${clientIp}`);
-    if (!limit.allowed) {
-      res.setHeader('Retry-After', String(limit.retryAfterSeconds));
-      res.status(429).json({
-        error: {
-          code: 'RATE_LIMITED',
-          message: 'Too many login attempts. Please wait before retrying.',
-          details: { retryAfterSeconds: limit.retryAfterSeconds },
-        },
-      });
-      return;
-    }
-
-    const parsed = firebaseLoginSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({
-        error: {
-          code: 'VALIDATION_ERROR',
-          message: parsed.error.issues[0]?.message ?? 'Firebase ID token is required',
-          details: parsed.error.flatten(),
-        },
-      });
-      return;
-    }
-
-    try {
-      const identity = await verifyFirebaseIdToken(parsed.data.idToken, config);
-
-      // Look up by linked firebase_uid first, then fall back to verified email.
-      let userRow = db
-        .prepare('SELECT * FROM users WHERE firebase_uid = ?')
-        .get(identity.uid) as UserRow | undefined;
-
-      if (!userRow) {
-        userRow = db
-          .prepare('SELECT * FROM users WHERE LOWER(email) = ? LIMIT 1')
-          .get(identity.email) as UserRow | undefined;
-      }
-
-      if (!userRow) {
-        res.status(404).json({
+  router.post(
+    '/firebase-login',
+    asyncHandler(async (req: Request, res: Response) => {
+      const clientIp = req.ip || 'unknown';
+      const limit = authLimiter.consume(`firebase-login:${clientIp}`);
+      if (!limit.allowed) {
+        res.setHeader('Retry-After', String(limit.retryAfterSeconds));
+        res.status(429).json({
           error: {
-            code: 'USER_NOT_FOUND',
-            message:
-              'No ParkPing account is linked to this email address yet. Create your QR first or log in with your mobile number and add this email in Settings.',
+            code: 'RATE_LIMITED',
+            message: 'Too many login attempts. Please wait before retrying.',
+            details: { retryAfterSeconds: limit.retryAfterSeconds },
           },
         });
         return;
       }
 
-      // Bind firebase_uid on first successful Firebase Email Link login.
-      if (!userRow.firebase_uid) {
-        db.prepare('UPDATE users SET firebase_uid = ? WHERE id = ?').run(
-          identity.uid,
-          userRow.id
-        );
-        userRow = { ...userRow, firebase_uid: identity.uid };
+      const parsed = firebaseLoginSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: {
+            code: 'VALIDATION_ERROR',
+            message: parsed.error.issues[0]?.message ?? 'Firebase ID token is required',
+            details: parsed.error.flatten(),
+          },
+        });
+        return;
       }
 
-      const token = signSessionToken(userRow.id, config.sessionSecret);
-      res.cookie(SESSION_COOKIE_NAME, token, sessionCookieOptions());
-      res.status(200).json({
-        token,
-        user: toOwnerProfile(userRow),
-      });
-    } catch (err) {
-      const typed = err as { status?: number; code?: string; message?: string };
-      res.status(typed.status ?? 500).json({
-        error: {
-          code: typed.code ?? 'INTERNAL_ERROR',
-          message: typed.message ?? 'Could not verify Firebase email login',
-        },
-      });
-    }
-  });
+      try {
+        const identity = await verifyFirebaseIdToken(parsed.data.idToken, config);
+
+        // Look up by linked firebase_uid first, then fall back to verified email.
+        let userRow = db
+          .prepare('SELECT * FROM users WHERE firebase_uid = ?')
+          .get(identity.uid) as UserRow | undefined;
+
+        if (!userRow) {
+          const normalizedFirebaseEmail = identity.email.trim().toLowerCase();
+          const matches = db
+            .prepare('SELECT * FROM users WHERE LOWER(email) = ?')
+            .all(normalizedFirebaseEmail) as unknown as UserRow[];
+          if (matches.length > 1) {
+            res.status(409).json({
+              error: {
+                code: 'EMAIL_AMBIGUOUS',
+                message:
+                  'More than one account uses this email. Log in with your mobile number and password instead.',
+              },
+            });
+            return;
+          }
+          userRow = matches[0];
+        }
+
+        if (!userRow) {
+          res.status(404).json({
+            error: {
+              code: 'USER_NOT_FOUND',
+              message:
+                'No ParkPing account is linked to this email address yet. Create your QR first or log in with your mobile number and add this email in Settings.',
+            },
+          });
+          return;
+        }
+
+        // Bind firebase_uid on first successful Firebase Email Link login.
+        if (!userRow.firebase_uid) {
+          db.prepare('UPDATE users SET firebase_uid = ? WHERE id = ?').run(
+            identity.uid,
+            userRow.id
+          );
+          userRow = { ...userRow, firebase_uid: identity.uid };
+        }
+
+        const token = signSessionToken(userRow.id, config.sessionSecret);
+        res.cookie(SESSION_COOKIE_NAME, token, sessionCookieOptions(config.cookieSecure));
+        res.status(200).json({
+          token,
+          user: toOwnerProfile(userRow),
+        });
+      } catch (err) {
+        const typed = err as { status?: number; code?: string; message?: string };
+        res.status(typed.status ?? 500).json({
+          error: {
+            code: typed.code ?? 'INTERNAL_ERROR',
+            message: typed.message ?? 'Could not verify Firebase email login',
+          },
+        });
+      }
+    })
+  );
 
   router.post('/logout', (_req: Request, res: Response) => {
     res.clearCookie(SESSION_COOKIE_NAME, { path: '/' });
@@ -295,7 +353,22 @@ export function createAuthRouter(
     const current = req.authUser!;
     const data = parsed.data;
     const nextName = data.name ?? current.name;
-    const nextEmail = data.email !== undefined ? data.email : current.email;
+    const nextEmail =
+      data.email !== undefined ? normalizeEmail(data.email) : current.email;
+    if (nextEmail && nextEmail !== normalizeEmail(current.email)) {
+      const conflict = db
+        .prepare('SELECT id FROM users WHERE LOWER(email) = ? AND id != ? LIMIT 1')
+        .get(nextEmail, current.id) as { id: string } | undefined;
+      if (conflict) {
+        res.status(409).json({
+          error: {
+            code: 'EMAIL_ALREADY_EXISTS',
+            message: 'Another account already uses this email address',
+          },
+        });
+        return;
+      }
+    }
     const nextChatId =
       data.telegramChatId !== undefined ? data.telegramChatId : current.telegram_chat_id;
     const nextNotifyTelegram =
@@ -333,10 +406,38 @@ export function createAuthRouter(
   router.post(
     '/telegram/link-code',
     requireAuth,
-    (req: AuthenticatedRequest, res: Response) => {
-      const code = generateLinkCode();
-      const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      if (!config.telegramBotToken && !config.telegramBotUsername) {
+        res.status(503).json({
+          error: {
+            code: 'TELEGRAM_NOT_CONFIGURED',
+            message:
+              'Telegram linking is not configured on the server yet. Add TELEGRAM_BOT_TOKEN to backend/.env and restart the backend.',
+          },
+        });
+        return;
+      }
 
+      const botUsername = await resolveTelegramBotUsername(config);
+      if (!botUsername) {
+        res.status(503).json({
+          error: {
+            code: 'TELEGRAM_NOT_CONFIGURED',
+            message:
+              'Could not resolve the Telegram bot username. Check TELEGRAM_BOT_TOKEN (and optionally TELEGRAM_BOT_USERNAME) in backend/.env.',
+          },
+        });
+        return;
+      }
+
+      const now = Date.now();
+      const code = generateLinkCode();
+      const expiresAt = new Date(now + 15 * 60 * 1000).toISOString();
+
+      // Clean up expired codes globally and any previous code for this owner.
+      db.prepare('DELETE FROM telegram_link_codes WHERE expires_at <= ?').run(
+        new Date(now).toISOString()
+      );
       db.prepare('DELETE FROM telegram_link_codes WHERE user_id = ?').run(
         req.authUser!.id
       );
@@ -344,54 +445,62 @@ export function createAuthRouter(
         'INSERT INTO telegram_link_codes (code, user_id, expires_at) VALUES (?, ?, ?)'
       ).run(code, req.authUser!.id, expiresAt);
 
-      const botUsername = config.telegramBotUsername;
-      const deepLinkUrl = botUsername
-        ? `https://t.me/${botUsername}?start=${encodeURIComponent(code)}`
-        : null;
-
       res.status(200).json({
         linkCode: code,
         expiresAt,
         botUsername,
-        deepLinkUrl,
+        deepLinkUrl: `https://t.me/${botUsername}?start=${encodeURIComponent(code)}`,
       });
-    }
+    })
   );
 
   return router;
 }
 
-export function createTelegramIntegrationRouter(db: DatabaseSync): Router {
+export function createTelegramIntegrationRouter(
+  db: DatabaseSync,
+  config: AppConfig,
+  webhookLimiter: SlidingWindowRateLimiter
+): Router {
   const router = Router();
 
-  router.post('/webhook', (req: Request, res: Response) => {
-    const body = req.body as {
-      message?: { text?: string; chat?: { id?: number | string } };
-    };
-    const text = body?.message?.text?.trim();
-    const chatId = body?.message?.chat?.id;
-    if (!text || chatId === undefined) {
-      res.status(200).json({ ok: true });
-      return;
-    }
-
-    const match = /^\/start\s+(LINK-[A-F0-9]+)$/i.exec(text);
-    if (match?.[1]) {
-      const linkCode = match[1].toUpperCase();
-      const row = db
-        .prepare('SELECT user_id, expires_at FROM telegram_link_codes WHERE code = ?')
-        .get(linkCode) as { user_id: string; expires_at: string } | undefined;
-
-      if (row && new Date(row.expires_at).getTime() > Date.now()) {
-        db.prepare(
-          'UPDATE users SET telegram_chat_id = ?, notify_telegram = 1 WHERE id = ?'
-        ).run(String(chatId), row.user_id);
-        db.prepare('DELETE FROM telegram_link_codes WHERE code = ?').run(linkCode);
+  router.post(
+    '/webhook',
+    asyncHandler(async (req: Request, res: Response) => {
+      // When a secret is configured, Telegram must echo it in this header.
+      if (config.telegramWebhookSecret) {
+        const provided = req.header('x-telegram-bot-api-secret-token') ?? '';
+        if (!safeStringEqual(provided, config.telegramWebhookSecret)) {
+          res.status(401).json({
+            error: { code: 'UNAUTHORIZED', message: 'Invalid Telegram webhook secret' },
+          });
+          return;
+        }
       }
-    }
 
-    res.status(200).json({ ok: true });
-  });
+      const body = req.body as {
+        message?: { text?: string; chat?: { id?: number | string } };
+      };
+      const text = body?.message?.text?.trim();
+      const chatId = body?.message?.chat?.id;
+      if (!text || chatId === undefined || chatId === null || chatId === '') {
+        res.status(200).json({ ok: true });
+        return;
+      }
+
+      // Limit link attempts per chat so a stolen/guessed code cannot be brute-forced.
+      const limit = webhookLimiter.consume(`telegram-start:${String(chatId)}`);
+      if (!limit.allowed) {
+        // Still answer 200 so Telegram does not retry the dropped update.
+        res.status(200).json({ ok: true });
+        return;
+      }
+
+      await processTelegramUpdate(db, config, body);
+
+      res.status(200).json({ ok: true });
+    })
+  );
 
   return router;
 }

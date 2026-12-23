@@ -13,6 +13,7 @@ import {
   Send,
   ShieldCheck,
   Smartphone,
+  Unlink,
   User,
 } from 'lucide-react';
 import type { TelegramLinkCodeResponse } from '../lib/types';
@@ -31,7 +32,7 @@ import {
 } from './ui';
 
 export function SettingsPanel() {
-  const { user, updateUser, signOut } = useAuth();
+  const { user, updateUser, signOut, refreshUser } = useAuth();
   const { toast } = useToast();
   const navigate = useNavigate();
 
@@ -47,7 +48,26 @@ export function SettingsPanel() {
 
   const [linkCode, setLinkCode] = useState<TelegramLinkCodeResponse | null>(null);
   const [linking, setLinking] = useState(false);
+  const [unlinking, setUnlinking] = useState(false);
+  const [savingChatId, setSavingChatId] = useState(false);
   const [linkError, setLinkError] = useState<string | null>(null);
+
+  // Once the owner taps "Open Telegram" and starts the bot, poll/refresh so the
+  // Linked badge updates without a manual page reload.
+  useEffect(() => {
+    if (!linkCode || user?.telegramLinked) return;
+    const sync = () => {
+      if (!document.hidden) void refreshUser();
+    };
+    const interval = window.setInterval(sync, 5000);
+    window.addEventListener('focus', sync);
+    document.addEventListener('visibilitychange', sync);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener('focus', sync);
+      document.removeEventListener('visibilitychange', sync);
+    };
+  }, [linkCode, refreshUser, user?.telegramLinked]);
 
   const [logoutOpen, setLogoutOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
@@ -122,6 +142,49 @@ export function SettingsPanel() {
     if (!linkCode) return;
     const copied = await copyText(linkCode.linkCode);
     toast(copied ? 'Link code copied.' : 'Could not copy the code.', copied ? 'success' : 'error');
+  };
+
+  const handleSaveManualChatId = async () => {
+    const trimmed = telegramChatId.trim();
+    if (!/^-?\d{4,20}$/.test(trimmed)) {
+      setLinkError('Enter a valid numeric Telegram Chat ID (4–20 digits).');
+      return;
+    }
+    setSavingChatId(true);
+    setLinkError(null);
+    try {
+      const response = await api.updatePreferences({
+        telegramChatId: trimmed,
+        notifyTelegram: true,
+      });
+      updateUser(response.user);
+      setTelegramChatId('');
+      setLinkCode(null);
+      toast('Telegram linked using your Chat ID!', 'success');
+    } catch (error) {
+      setLinkError(errorMessage(error, 'Could not save Telegram Chat ID.'));
+    } finally {
+      setSavingChatId(false);
+    }
+  };
+
+  const handleUnlinkTelegram = async () => {
+    setUnlinking(true);
+    setLinkError(null);
+    try {
+      const response = await api.updatePreferences({
+        telegramChatId: null,
+        notifyTelegram: false,
+      });
+      updateUser(response.user);
+      setLinkCode(null);
+      setTelegramChatId('');
+      toast('Telegram unlinked.', 'success');
+    } catch (error) {
+      setLinkError(errorMessage(error, 'Could not unlink Telegram.'));
+    } finally {
+      setUnlinking(false);
+    }
   };
 
   const handleLogout = async () => {
@@ -300,13 +363,57 @@ export function SettingsPanel() {
                   size="sm"
                   leftIcon={Link2}
                   loading={linking}
+                  disabled={unlinking || savingChatId}
                   onClick={handleGenerateLinkCode}
                 >
                   {user.telegramLinked ? 'Generate a new link code' : 'Link Telegram'}
                 </Button>
+                {user.telegramLinked ? (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    leftIcon={Unlink}
+                    loading={unlinking}
+                    disabled={linking || savingChatId}
+                    className="text-coral hover:bg-coral-soft"
+                    onClick={handleUnlinkTelegram}
+                  >
+                    Unlink Telegram
+                  </Button>
+                ) : null}
                 <span className="text-[11px] text-ink-muted">
                   Codes expire quickly for your security.
                 </span>
+              </div>
+
+              <div className="mt-4 rounded-2xl border border-ink/10 bg-cream/70 p-4">
+                <Field
+                  label="Or link manually with Chat ID"
+                  htmlFor="settings-telegram-chat-id"
+                  hint="Send /start to your bot or @userinfobot on Telegram to get your numeric Chat ID."
+                >
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <TextInput
+                      id="settings-telegram-chat-id"
+                      inputMode="numeric"
+                      value={telegramChatId}
+                      onChange={(event) => setTelegramChatId(event.target.value)}
+                      placeholder="e.g. 123456789"
+                      maxLength={20}
+                      disabled={savingChatId || unlinking}
+                      className="flex-1 bg-white"
+                    />
+                    <Button
+                      variant="secondary"
+                      size="md"
+                      loading={savingChatId}
+                      disabled={savingChatId || unlinking || !telegramChatId.trim()}
+                      onClick={handleSaveManualChatId}
+                    >
+                      Save Chat ID
+                    </Button>
+                  </div>
+                </Field>
               </div>
             </div>
           </div>
