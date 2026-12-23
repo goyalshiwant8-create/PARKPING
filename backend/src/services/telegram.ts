@@ -87,12 +87,18 @@ export async function sendTelegramMessage(
 
 export interface TelegramUpdatePayload {
   update_id?: number;
-  message?: { text?: string; chat?: { id?: number | string } };
+  message?: {
+    text?: string;
+    chat?: { id?: number | string };
+    reply_to_message?: { text?: string };
+  };
 }
 
 /**
- * Processes an incoming Telegram update containing `/start LINK-XXXX`.
- * Shared by both the HTTPS webhook route and local long-polling.
+ * Processes an incoming Telegram update:
+ * 1) `/start LINK-XXXX` — links the owner's Telegram chat.
+ * 2) Direct reply to an alert message (or plain message when an alert is waiting)
+ *    — saves the owner's reply in SQLite so the scanner sees it live.
  */
 export async function processTelegramUpdate(
   db: DatabaseSync,
@@ -105,40 +111,110 @@ export async function processTelegramUpdate(
     return false;
   }
 
-  // Accept "/start LINK-XXXX" and "/start@BotName LINK-XXXX".
-  const match = /^\/start(?:@\w+)?(?:\s+(LINK-[A-F0-9]+))?(?:\s|$)/i.exec(text);
-  const rawCode = match?.[1];
-  if (!rawCode) {
-    return false;
-  }
+  const chatIdStr = String(chatId);
 
-  const linkCode = rawCode.toUpperCase();
-  const row = db
-    .prepare('SELECT user_id, expires_at FROM telegram_link_codes WHERE code = ?')
-    .get(linkCode) as { user_id: string; expires_at: string } | undefined;
+  // 1) Handle /start LINK-XXXX
+  const startMatch = /^\/start(?:@\w+)?(?:\s+(LINK-[A-F0-9]+))?(?:\s|$)/i.exec(text);
+  if (startMatch) {
+    const rawCode = startMatch[1];
+    if (!rawCode) {
+      return false;
+    }
 
-  if (!row || new Date(row.expires_at).getTime() <= Date.now()) {
+    const linkCode = rawCode.toUpperCase();
+    const row = db
+      .prepare('SELECT user_id, expires_at FROM telegram_link_codes WHERE code = ?')
+      .get(linkCode) as { user_id: string; expires_at: string } | undefined;
+
+    if (!row || new Date(row.expires_at).getTime() <= Date.now()) {
+      await sendTelegramMessage(
+        config,
+        chatIdStr,
+        '⚠️ This link code is invalid or expired. Generate a fresh code in ParkPing → Settings.'
+      );
+      return false;
+    }
+
+    // A Telegram chat can only receive alerts for one ParkPing account at a time.
+    db.prepare(
+      'UPDATE users SET telegram_chat_id = NULL, notify_telegram = 0 WHERE telegram_chat_id = ? AND id != ?'
+    ).run(chatIdStr, row.user_id);
+    db.prepare(
+      'UPDATE users SET telegram_chat_id = ?, notify_telegram = 1 WHERE id = ?'
+    ).run(chatIdStr, row.user_id);
+    db.prepare('DELETE FROM telegram_link_codes WHERE code = ?').run(linkCode);
+
     await sendTelegramMessage(
       config,
-      String(chatId),
-      '⚠️ This link code is invalid or expired. Generate a fresh code in ParkPing → Settings.'
+      chatIdStr,
+      '✅ <b>ParkPing connected!</b>\nYou will now receive private parking alerts here.\n\n<i>Tip: Reply directly to any alert message and the scanner will see your reply live!</i>'
     );
+    return true;
+  }
+
+  // Ignore other slash commands
+  if (text.startsWith('/')) {
     return false;
   }
 
-  // A Telegram chat can only receive alerts for one ParkPing account at a time.
-  db.prepare(
-    'UPDATE users SET telegram_chat_id = NULL, notify_telegram = 0 WHERE telegram_chat_id = ? AND id != ?'
-  ).run(String(chatId), row.user_id);
-  db.prepare(
-    'UPDATE users SET telegram_chat_id = ?, notify_telegram = 1 WHERE id = ?'
-  ).run(String(chatId), row.user_id);
-  db.prepare('DELETE FROM telegram_link_codes WHERE code = ?').run(linkCode);
+  // 2) Handle owner's direct reply in Telegram
+  const owner = db
+    .prepare('SELECT id FROM users WHERE telegram_chat_id = ? LIMIT 1')
+    .get(chatIdStr) as { id: string } | undefined;
 
+  if (!owner) {
+    return false;
+  }
+
+  const replyText = text.slice(0, 240);
+  const quotedText = body?.message?.reply_to_message?.text ?? '';
+  const alertIdMatch = /alertId=([0-9a-f-]{36})/i.exec(quotedText);
+
+  let targetAlertId: string | null = null;
+  if (alertIdMatch?.[1]) {
+    const found = db
+      .prepare(
+        `SELECT a.id FROM alerts a
+         JOIN vehicles v ON v.id = a.vehicle_id
+         WHERE a.id = ? AND v.user_id = ? LIMIT 1`
+      )
+      .get(alertIdMatch[1], owner.id) as { id: string } | undefined;
+    if (found) targetAlertId = found.id;
+  }
+
+  // Fallback: if the owner sent a normal message without quoting, attach it to their
+  // most recent unreplied alert so replying in Telegram always feels effortless.
+  if (!targetAlertId) {
+    const latest = db
+      .prepare(
+        `SELECT a.id FROM alerts a
+         JOIN vehicles v ON v.id = a.vehicle_id
+         WHERE v.user_id = ? AND a.status != 'replied'
+         ORDER BY a.created_at DESC LIMIT 1`
+      )
+      .get(owner.id) as { id: string } | undefined;
+    if (latest) targetAlertId = latest.id;
+  }
+
+  if (!targetAlertId) {
+    return false;
+  }
+
+  const now = new Date().toISOString();
+  db.prepare(
+    `UPDATE alerts
+     SET status = 'replied', quick_reply_code = 'custom', owner_reply_text = ?, replied_at = ?
+     WHERE id = ?`
+  ).run(replyText, now, targetAlertId);
+
+  const safeEcho = replyText
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;');
   await sendTelegramMessage(
     config,
-    String(chatId),
-    '✅ <b>ParkPing connected!</b>\nYou will now receive private parking alerts here.'
+    chatIdStr,
+    `✅ <b>Reply sent to scanner!</b>\n"${safeEcho}"`
   );
   return true;
 }
