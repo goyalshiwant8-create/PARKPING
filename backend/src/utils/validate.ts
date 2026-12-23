@@ -75,6 +75,11 @@ export const loginSchema = z.object({
 
 export const firebaseLoginSchema = z.object({
   idToken: z.string().trim().min(20, 'Firebase ID token is required').max(4096),
+  handoffCode: z.string().trim().min(10).max(128).optional(),
+});
+
+export const handoffStartSchema = z.object({
+  email: z.string().trim().email('Valid email address required').max(160),
 });
 
 export const updatePreferencesSchema = z.object({

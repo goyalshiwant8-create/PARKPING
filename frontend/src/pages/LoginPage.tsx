@@ -17,6 +17,7 @@ import { api, errorMessage } from '../lib/api';
 import {
   checkIsEmailSignInLink,
   completeEmailSignInLink,
+  extractHandoffCode,
   getStoredSignInEmail,
   isFirebaseConfigured,
   sendEmailSignInLink,
@@ -85,6 +86,7 @@ export default function LoginPage() {
 
   const [email, setEmail] = useState(() => getStoredSignInEmail() ?? '');
   const [linkSentTo, setLinkSentTo] = useState<string | null>(null);
+  const [handoffCode, setHandoffCode] = useState<string | null>(null);
   const [pastedLink, setPastedLink] = useState('');
   const [showPasteBox, setShowPasteBox] = useState(false);
   const [verifyingLink, setVerifyingLink] = useState(false);
@@ -113,9 +115,11 @@ export default function LoginPage() {
       setVerifyingLink(true);
       setError(null);
       try {
+        const extractedHandoff = extractHandoffCode(linkUrl);
         const idToken = await completeEmailSignInLink(targetEmail, linkUrl);
-        const response = await api.firebaseLogin(idToken);
+        const response = await api.firebaseLogin(idToken, extractedHandoff);
         signIn(response.token, response.user);
+        setHandoffCode(null);
         toast(`Welcome back, ${firstName(response.user.name)}!`, 'success');
         navigate(getDestination('/dashboard'), { replace: true });
       } catch (err) {
@@ -211,6 +215,39 @@ export default function LoginPage() {
     }
   };
 
+  // Poll cross-device handoff status so when the user verifies on their phone,
+  // this laptop browser automatically logs in without touching anything.
+  useEffect(() => {
+    if (!handoffCode || !linkSentTo) return;
+    let cancelled = false;
+
+    const poll = async () => {
+      try {
+        const res = await api.checkHandoffStatus(handoffCode);
+        if (cancelled) return;
+        if (res.status === 'verified') {
+          setHandoffCode(null);
+          signIn(res.token, res.user);
+          toast(`Verified on phone! Welcome, ${firstName(res.user.name)}.`, 'success');
+          navigate(getDestination('/dashboard'), { replace: true });
+        } else if (res.status === 'expired') {
+          setHandoffCode(null);
+        }
+      } catch {
+        /* ignore transient poll failures */
+      }
+    };
+
+    const timer = window.setInterval(() => {
+      void poll();
+    }, 2500);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [getDestination, handoffCode, linkSentTo, navigate, signIn, toast]);
+
   const handleSendEmailLink = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (submitting || verifyingLink) return;
@@ -226,8 +263,16 @@ export default function LoginPage() {
     setSubmitting(true);
     setError(null);
     try {
-      await sendEmailSignInLink(email);
       const normalized = email.trim().toLowerCase();
+      let newHandoff: string | null = null;
+      try {
+        const h = await api.startHandoff(normalized);
+        newHandoff = h.handoffCode;
+      } catch {
+        /* fall back to standard link if handoff init fails */
+      }
+      await sendEmailSignInLink(normalized, newHandoff);
+      setHandoffCode(newHandoff);
       setLinkSentTo(normalized);
       toast('Verification link sent.', 'success');
     } catch (err) {
@@ -335,10 +380,18 @@ export default function LoginPage() {
                         className="mt-0.5 h-5 w-5 shrink-0 text-pine"
                         aria-hidden="true"
                       />
-                      <p className="text-xs leading-5 text-ink-muted">
-                        Link sent to <strong className="text-ink">{linkSentTo}</strong>. Open it,
-                        or paste the copied Gmail link below.
-                      </p>
+                      <div className="space-y-1">
+                        <p className="text-xs leading-5 text-ink-muted">
+                          Link sent to <strong className="text-ink">{linkSentTo}</strong>. Open it
+                          on your phone to verify and log in here automatically.
+                        </p>
+                        {handoffCode ? (
+                          <p className="flex items-center gap-1.5 text-[11px] font-semibold text-pine">
+                            <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                            Waiting for phone verification…
+                          </p>
+                        ) : null}
+                      </div>
                     </div>
                     <form
                       onSubmit={(e) => {
@@ -386,7 +439,7 @@ export default function LoginPage() {
                           setSubmitting(true);
                           setError(null);
                           try {
-                            await sendEmailSignInLink(linkSentTo);
+                            await sendEmailSignInLink(linkSentTo, handoffCode);
                             toast('Link sent again.', 'success');
                           } catch (err) {
                             setError(friendlyFirebaseError(err));
@@ -403,6 +456,7 @@ export default function LoginPage() {
                         size="sm"
                         onClick={() => {
                           setLinkSentTo(null);
+                          setHandoffCode(null);
                           setPastedLink('');
                           setError(null);
                         }}

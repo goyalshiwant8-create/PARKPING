@@ -133,6 +133,14 @@ export function openDatabase(dbPath: string): DatabaseSync {
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       expires_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS auth_handoffs (
+      code TEXT PRIMARY KEY,
+      email TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+      expires_at TEXT NOT NULL
+    );
   `);
 
   // Safe migration for existing databases created before firebase_uid was added.

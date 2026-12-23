@@ -25,6 +25,13 @@ export function apiUrl(path: string): string {
   return `${API_BASE}${path.startsWith('/') ? path : `/${path}`}`;
 }
 
+/** Resolves a backend-served asset path (e.g. /uploads/vehicles/x.webp) against VITE_API_URL. */
+export function assetUrl(path: string | null | undefined): string {
+  if (!path) return '';
+  if (/^(?:https?:|data:|blob:)/i.test(path)) return path;
+  return apiUrl(path);
+}
+
 /* ------------------------------------------------------------------ */
 /* Token + cached profile                                              */
 /* ------------------------------------------------------------------ */
@@ -257,12 +264,28 @@ export const api = {
       auth: false,
     }),
 
-  firebaseLogin: (idToken: string) =>
+  firebaseLogin: (idToken: string, handoffCode?: string | null) =>
     request<AuthSuccessResponse>('/api/auth/firebase-login', {
       method: 'POST',
-      body: JSON.stringify({ idToken }),
+      body: JSON.stringify({
+        idToken,
+        ...(handoffCode ? { handoffCode } : {}),
+      }),
       auth: false,
     }),
+
+  startHandoff: (email: string) =>
+    request<{ handoffCode: string; expiresAt: string }>('/api/auth/handoff/start', {
+      method: 'POST',
+      body: JSON.stringify({ email }),
+      auth: false,
+    }),
+
+  checkHandoffStatus: (code: string) =>
+    request<
+      | { status: 'pending' | 'expired' }
+      | { status: 'verified'; token: string; user: OwnerProfile }
+    >(`/api/auth/handoff/status?code=${encodeURIComponent(code)}`, { auth: false }),
 
   logout: () => request<{ ok: true }>('/api/auth/logout', { method: 'POST' }),
 

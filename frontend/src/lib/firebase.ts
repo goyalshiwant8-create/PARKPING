@@ -63,11 +63,18 @@ export function checkIsEmailSignInLink(url: string): boolean {
   }
 }
 
-export async function sendEmailSignInLink(email: string): Promise<void> {
+export async function sendEmailSignInLink(
+  email: string,
+  handoffCode?: string | null,
+): Promise<void> {
   const auth = getFirebaseAuth();
   const normalized = email.trim().toLowerCase();
+  const continueUrl = new URL(`${window.location.origin}/login`);
+  if (handoffCode) {
+    continueUrl.searchParams.set('handoff', handoffCode);
+  }
   const actionCodeSettings = {
-    url: `${window.location.origin}/login`,
+    url: continueUrl.toString(),
     handleCodeInApp: true,
   };
   await sendSignInLinkToEmail(auth, normalized, actionCodeSettings);
@@ -76,6 +83,22 @@ export async function sendEmailSignInLink(email: string): Promise<void> {
   } catch {
     /* ignore storage errors */
   }
+}
+
+export function extractHandoffCode(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const direct = parsed.searchParams.get('handoff');
+    if (direct) return direct;
+    const nested = parsed.searchParams.get('continueUrl');
+    if (nested) {
+      const inner = new URL(nested);
+      return inner.searchParams.get('handoff');
+    }
+  } catch {
+    /* ignore malformed URLs */
+  }
+  return null;
 }
 
 export function normalizeEmailSignInUrl(rawUrl: string): string {
@@ -90,6 +113,8 @@ export function normalizeEmailSignInUrl(rawUrl: string): string {
       target.searchParams.set('oobCode', oobCode);
       const apiKey = parsed.searchParams.get('apiKey') || firebaseConfig.apiKey;
       if (apiKey) target.searchParams.set('apiKey', apiKey);
+      const handoff = extractHandoffCode(trimmed);
+      if (handoff) target.searchParams.set('handoff', handoff);
       return target.toString();
     }
   } catch {

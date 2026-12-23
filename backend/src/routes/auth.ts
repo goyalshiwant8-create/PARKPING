@@ -11,6 +11,7 @@ import {
 } from '../middleware/auth.js';
 import {
   generateLinkCode,
+  generateOpaqueToken,
   hashPassword,
   normalizePhone,
   signSessionToken,
@@ -25,6 +26,7 @@ import {
 } from '../services/telegram.js';
 import {
   firebaseLoginSchema,
+  handoffStartSchema,
   loginSchema,
   registerSchema,
   updatePreferencesSchema,
@@ -329,6 +331,30 @@ export function createAuthRouter(
           userRow = { ...userRow, firebase_uid: identity.uid };
         }
 
+        // If this login came from a cross-device handoff link (laptop waiting for phone),
+        // mark the handoff verified so the laptop automatically logs in on its next poll.
+        if (parsed.data.handoffCode) {
+          const nowIso = new Date().toISOString();
+          const handoffRow = db
+            .prepare(
+              'SELECT code, email, status, expires_at FROM auth_handoffs WHERE code = ?'
+            )
+            .get(parsed.data.handoffCode) as
+            | { code: string; email: string; status: string; expires_at: string }
+            | undefined;
+
+          if (
+            handoffRow &&
+            handoffRow.status === 'pending' &&
+            handoffRow.expires_at > nowIso &&
+            handoffRow.email.toLowerCase() === identity.email.toLowerCase()
+          ) {
+            db.prepare(
+              "UPDATE auth_handoffs SET status = 'verified', user_id = ? WHERE code = ?"
+            ).run(userRow.id, handoffRow.code);
+          }
+        }
+
         const token = signSessionToken(userRow.id, config.sessionSecret);
         res.cookie(SESSION_COOKIE_NAME, token, sessionCookieOptions(config.cookieSecure));
         res.status(200).json({
@@ -346,6 +372,96 @@ export function createAuthRouter(
       }
     })
   );
+
+  // Starts a cross-device login handoff (laptop requests link -> phone verifies -> laptop auto-logs in).
+  router.post('/handoff/start', (req: Request, res: Response) => {
+    const clientIp = req.ip || 'unknown';
+    const limit = authLimiter.consume(`handoff-start:${clientIp}`);
+    if (!limit.allowed) {
+      res.setHeader('Retry-After', String(limit.retryAfterSeconds));
+      res.status(429).json({
+        error: {
+          code: 'RATE_LIMITED',
+          message: 'Too many login requests. Please wait a moment.',
+          details: { retryAfterSeconds: limit.retryAfterSeconds },
+        },
+      });
+      return;
+    }
+
+    const parsed = handoffStartSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: parsed.error.issues[0]?.message ?? 'Valid email address required',
+        },
+      });
+      return;
+    }
+
+    const now = Date.now();
+    const handoffCode = generateOpaqueToken(18);
+    const expiresAt = new Date(now + 15 * 60 * 1000).toISOString();
+    const normalizedEmail = parsed.data.email.trim().toLowerCase();
+
+    db.prepare('DELETE FROM auth_handoffs WHERE expires_at <= ?').run(
+      new Date(now).toISOString()
+    );
+    db.prepare(
+      "INSERT INTO auth_handoffs (code, email, status, user_id, expires_at) VALUES (?, ?, 'pending', NULL, ?)"
+    ).run(handoffCode, normalizedEmail, expiresAt);
+
+    res.status(200).json({ handoffCode, expiresAt });
+  });
+
+  // Polled by the waiting laptop browser to claim its session once the phone verifies.
+  router.get('/handoff/status', (req: Request, res: Response) => {
+    const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
+    if (!code) {
+      res.status(400).json({
+        error: { code: 'VALIDATION_ERROR', message: 'code query parameter is required' },
+      });
+      return;
+    }
+
+    const row = db
+      .prepare('SELECT code, status, user_id, expires_at FROM auth_handoffs WHERE code = ?')
+      .get(code) as
+      | { code: string; status: string; user_id: string | null; expires_at: string }
+      | undefined;
+
+    if (!row || new Date(row.expires_at).getTime() <= Date.now()) {
+      if (row) db.prepare('DELETE FROM auth_handoffs WHERE code = ?').run(row.code);
+      res.status(200).json({ status: 'expired' });
+      return;
+    }
+
+    if (row.status !== 'verified' || !row.user_id) {
+      res.status(200).json({ status: 'pending' });
+      return;
+    }
+
+    const userRow = db
+      .prepare('SELECT * FROM users WHERE id = ?')
+      .get(row.user_id) as UserRow | undefined;
+
+    // Single-use: consume the handoff row immediately.
+    db.prepare('DELETE FROM auth_handoffs WHERE code = ?').run(row.code);
+
+    if (!userRow) {
+      res.status(200).json({ status: 'expired' });
+      return;
+    }
+
+    const token = signSessionToken(userRow.id, config.sessionSecret);
+    res.cookie(SESSION_COOKIE_NAME, token, sessionCookieOptions(config.cookieSecure));
+    res.status(200).json({
+      status: 'verified',
+      token,
+      user: toOwnerProfile(userRow),
+    });
+  });
 
   router.post('/logout', (_req: Request, res: Response) => {
     res.clearCookie(SESSION_COOKIE_NAME, { path: '/' });
