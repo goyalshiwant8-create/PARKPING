@@ -59,6 +59,7 @@ function friendlyFirebaseError(err: unknown): string {
     case 'auth/invalid-action-code':
       return 'Link invalid or already used.';
     case 'auth/unauthorized-domain':
+    case 'auth/unauthorized-continue-uri':
       return 'Domain not authorized in Firebase Console.';
     case 'auth/operation-not-allowed':
       return 'Enable Email link sign-in in Firebase Console.';
@@ -91,6 +92,10 @@ export default function LoginPage() {
   const [showPasteBox, setShowPasteBox] = useState(false);
   const [verifyingLink, setVerifyingLink] = useState(false);
   const [needsEmailConfirm, setNeedsEmailConfirm] = useState(false);
+  const [crossDeviceVerified, setCrossDeviceVerified] = useState<{
+    token: string;
+    user: NonNullable<typeof user>;
+  } | null>(null);
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -116,10 +121,25 @@ export default function LoginPage() {
       setError(null);
       try {
         const extractedHandoff = extractHandoffCode(linkUrl);
+        const isOpenedOnOtherDevice =
+          Boolean(extractedHandoff) && !getStoredSignInEmail() && linkUrl === window.location.href;
         const idToken = await completeEmailSignInLink(targetEmail, linkUrl);
         const response = await api.firebaseLogin(idToken, extractedHandoff);
-        signIn(response.token, response.user);
         setHandoffCode(null);
+
+        if (isOpenedOnOtherDevice) {
+          // Cross-device verification: show a clean "Verified!" card on the phone
+          // instead of opening the full dashboard here. The waiting laptop logs in automatically.
+          setNeedsEmailConfirm(false);
+          setCrossDeviceVerified({ token: response.token, user: response.user });
+          if (window.location.search) {
+            window.history.replaceState({}, document.title, window.location.pathname);
+          }
+          toast('Verified! Check your laptop.', 'success');
+          return;
+        }
+
+        signIn(response.token, response.user);
         toast(`Welcome back, ${firstName(response.user.name)}!`, 'success');
         navigate(getDestination('/dashboard'), { replace: true });
       } catch (err) {
@@ -368,7 +388,30 @@ export default function LoginPage() {
 
             {tab === 'email' ? (
               <div className="mt-5">
-                {verifyingLink ? (
+                {crossDeviceVerified ? (
+                  <div className="space-y-4 rounded-3xl border border-pine/20 bg-mint-50 p-6 text-center">
+                    <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-pine text-cream shadow-sm">
+                      <CheckCircle2 className="h-8 w-8" aria-hidden="true" />
+                    </div>
+                    <div>
+                      <h2 className="font-display text-xl font-extrabold text-ink">Verified!</h2>
+                      <p className="mt-1.5 text-xs leading-5 text-ink-muted">
+                        Your laptop is logging in automatically right now. You can close this tab.
+                      </p>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      fullWidth
+                      onClick={() => {
+                        signIn(crossDeviceVerified.token, crossDeviceVerified.user);
+                        navigate(getDestination('/dashboard'), { replace: true });
+                      }}
+                    >
+                      Open Dashboard here instead
+                    </Button>
+                  </div>
+                ) : verifyingLink ? (
                   <div className="flex flex-col items-center gap-2.5 rounded-2xl border border-pine/15 bg-mint-50 p-6 text-center">
                     <Loader2 className="h-6 w-6 animate-spin text-pine" aria-hidden="true" />
                     <p className="text-sm font-bold text-ink">Verifying email link…</p>
