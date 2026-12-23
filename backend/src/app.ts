@@ -45,8 +45,14 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     Math.max(config.scanAlertLimitPerWindow * 5, 15),
     config.scanAlertWindowMs
   );
+  const telegramWebhookLimiter = new SlidingWindowRateLimiter(20, 15 * 60 * 1000);
+  const replyLimiter = new SlidingWindowRateLimiter(120, 15 * 60 * 1000);
 
   const app = express();
+
+  // Required behind reverse proxies (Render/Railway/Vercel/Nginx) so req.ip is
+  // the real client address and per-IP rate limits work as intended.
+  app.set('trust proxy', config.trustProxy);
 
   const allowedOrigins = new Set([
     config.frontendOrigin.replace(/\/$/, ''),
@@ -94,14 +100,17 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   });
 
   app.use('/api/auth', createAuthRouter(db, config, authLimiter));
-  app.use('/api/integrations/telegram', createTelegramIntegrationRouter(db));
+  app.use(
+    '/api/integrations/telegram',
+    createTelegramIntegrationRouter(db, config, telegramWebhookLimiter)
+  );
   app.use('/api/onboarding', createOnboardingRouter(db, config, authLimiter));
   app.use('/api/vehicles', createVehiclesRouter(db, config));
   app.use(
     '/api/scan',
     createScanRouter(db, config, scanLimiter, globalIpLimiter, dispatcher)
   );
-  app.use('/api/alerts', createAlertsRouter(db, config));
+  app.use('/api/alerts', createAlertsRouter(db, config, replyLimiter));
 
   app.use('/api', (_req: Request, res: Response) => {
     res.status(404).json({
@@ -109,7 +118,57 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     });
   });
 
-  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+
+    const typed = err as {
+      status?: number;
+      statusCode?: number;
+      code?: string;
+      message?: string;
+      type?: string;
+    };
+    const status =
+      typeof typed.status === 'number'
+        ? typed.status
+        : typeof typed.statusCode === 'number'
+          ? typed.statusCode
+          : 500;
+
+    if (typed.type === 'entity.too.large') {
+      res.status(413).json({
+        error: { code: 'PAYLOAD_TOO_LARGE', message: 'Request body is too large' },
+      });
+      return;
+    }
+    if (typed.type === 'entity.parse.failed' || (status === 400 && err instanceof SyntaxError)) {
+      res.status(400).json({
+        error: { code: 'VALIDATION_ERROR', message: 'Request body must be valid JSON' },
+      });
+      return;
+    }
+    if (status >= 400 && status < 500) {
+      res.status(status).json({
+        error: {
+          code:
+            typeof typed.code === 'string' && /^[A-Z][A-Z0-9_]*$/.test(typed.code)
+              ? typed.code
+              : 'BAD_REQUEST',
+          message: typed.message ?? 'Bad request',
+        },
+      });
+      return;
+    }
+    if (typeof typed.message === 'string' && typed.message.includes('UNIQUE constraint failed')) {
+      res.status(409).json({
+        error: { code: 'CONFLICT', message: 'That record already exists' },
+      });
+      return;
+    }
+
     console.error('[ParkPing] Unhandled API error:', err);
     res.status(500).json({
       error: {
@@ -127,6 +186,8 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
       authLimiter.dispose();
       scanLimiter.dispose();
       globalIpLimiter.dispose();
+      telegramWebhookLimiter.dispose();
+      replyLimiter.dispose();
       db.close();
     },
   };

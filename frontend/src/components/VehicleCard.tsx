@@ -12,6 +12,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import type { OwnerVehicle } from '../lib/types';
+import { assetUrl } from '../lib/api';
 import { VEHICLE_TYPE_LABEL } from '../lib/constants';
 import { cn } from '../lib/cn';
 import { Badge, Button } from './ui';
@@ -50,7 +51,7 @@ export function VehicleCard({
       <div className="relative aspect-[16/10] overflow-hidden bg-gradient-to-br from-mint-100 via-cream to-sand">
         {showPhoto ? (
           <img
-            src={vehicle.photoUrl ?? ''}
+            src={assetUrl(vehicle.photoUrl)}
             alt={vehicle.vehicleLabel}
             className="h-full w-full object-cover transition duration-500 group-hover:scale-[1.03]"
             onError={() => setPhotoFailed(true)}

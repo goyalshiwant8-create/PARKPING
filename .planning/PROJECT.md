@@ -12,17 +12,18 @@ Anyone blocked by a parked vehicle can alert the owner in seconds and receive a 
 
 ### Validated
 
-(None yet — ship to validate)
+- [x] **AUTH-01**: New users can onboard with name, mobile number, PIN/password, vehicle plate, label/type, and vehicle photo (via `/login` Sign up + `/create`, or atomic `POST /api/onboarding`)
+- [x] **AUTH-02**: Registered owners can log in with mobile number and PIN/password (or Firebase Email Link) and manage notification preferences
+- [x] **VEH-01**: Owners can create, edit, pause/resume, delete vehicles, and regenerate QR tokens
+- [x] **IMG-01**: Uploaded vehicle photos are validated, resized, and stripped of all EXIF/GPS metadata
+- [x] **SCAN-01**: Public scan endpoint returns vehicle photo/label/masked plate and NEVER leaks PII
+- [x] **ALRT-01**: Blocked drivers can trigger rate-limited alerts and poll for live owner quick replies
+- [x] **NOTF-01**: Notification engine dispatches alerts via in-app inbox, Telegram Bot API, and SMTP Email
+- [x] **UI-01**: Frontend implements landing, auth, create, dashboard/inbox/settings, card studio, scan, reply and 404 routes
 
 ### Active
 
-- [ ] **AUTH-01**: New users can onboard with name, mobile number, PIN/password, vehicle plate, label/type, and vehicle photo
-- [ ] **AUTH-02**: Registered owners can log in with mobile number and PIN/password and manage notification preferences
-- [ ] **VEH-01**: Owners can create, edit, pause/resume, delete vehicles, and regenerate QR tokens
-- [ ] **IMG-01**: Uploaded vehicle photos are validated, resized, and stripped of all EXIF/GPS metadata
-- [ ] **SCAN-01**: Public scan endpoint returns vehicle photo/label/masked plate and NEVER leaks PII
-- [ ] **ALRT-01**: Blocked drivers can trigger rate-limited alerts and poll for live owner quick replies
-- [ ] **NOTF-01**: Notification engine dispatches alerts via in-app inbox, Telegram Bot, and Email (with SMS adapter hook)
+(None — v1 complete; optional future work: SMS/WhatsApp adapters, push notifications)
 
 ### Out of Scope
 
@@ -43,9 +44,11 @@ Anyone blocked by a parked vehicle can alert the owner in seconds and receive a 
 
 | Decision | Rationale | Outcome |
 |----------|-----------|---------|
-| Separate `backend/` + `frontend/` with locked `API_CONTRACT.md` | Prevents Antigravity and OpenCode AI from creating merge conflicts | — Pending |
-| Node.js + Express + TypeScript + `node:sqlite` | Zero native build toolchain issues on Windows Node v26 | — Pending |
-| Image sanitization with `sharp` (WebP re-encode) | Automatically strips EXIF GPS metadata and rejects malformed image uploads | — Pending |
+| Separate `backend/` + `frontend/` with locked `API_CONTRACT.md` | Prevents Antigravity and OpenCode AI from creating merge conflicts | Complete |
+| Node.js + Express + TypeScript + `node:sqlite` | Zero native build toolchain issues on Windows Node 26 | Complete |
+| Image sanitization with `sharp` (WebP re-encode) | Automatically strips EXIF GPS metadata and rejects malformed image uploads | Complete |
+| `TRUST_PROXY` + production secure cookie config | Per-IP rate limiting and cookies behave correctly behind cloud proxies | Complete |
+| Telegram HTML parse mode + escaped values + secret webhook verification | Prevents Telegram parse errors and webhook abuse | Complete |
 
 ---
-*Last updated: 2026-12-15 after initial project setup*
+*Last updated: 2026-12-24 after full verification and error fixes*

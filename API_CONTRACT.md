@@ -14,9 +14,11 @@
 - **Frontend Dev URL:** `http://localhost:5173` (Vite) or `http://localhost:3000` (Next.js)
 - **CORS:** Backend allows `http://localhost:5173`, `http://localhost:3000`, and `FRONTEND_ORIGIN` from `.env` with `credentials: true`.
 - **Recommended Frontend Proxy:** Proxy `/api` and `/uploads` to `http://localhost:4000` so relative URLs like `/api/auth/login` and `/uploads/vehicles/...` work identically in dev and production.
+- **Privacy boundary for assets:** Backend returns relative asset paths such as `photoUrl: "/uploads/vehicles/<file>.webp"`. In dev the frontend proxies `/api` and `/uploads` to `http://localhost:4000`; in split-origin production set `VITE_API_URL` and resolve asset paths against it (implemented via `assetUrl()` in `frontend/src/lib/api.ts`).
 - **Auth Mechanism:**
-  - `POST /api/auth/register`, `POST /api/auth/login`, and `POST /api/onboarding` return `{ token, user, ... }` AND set an `HttpOnly` cookie (`parkping_session`).
+  - `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/firebase-login`, and `POST /api/onboarding` return `{ token, user, ... }` AND set an `HttpOnly` cookie (`parkping_session`).
   - Frontend should store `token` (e.g. `localStorage`) and attach `Authorization: Bearer <token>` on authenticated requests (and also pass `credentials: 'include'`).
+  - In production (`NODE_ENV=production` or `COOKIE_SECURE=true`) the session cookie is marked `Secure`.
 
 ---
 
@@ -36,7 +38,7 @@ Every non-2xx response returns JSON matching `ApiErrorResponse`:
 }
 ```
 Common error codes:
-`VALIDATION_ERROR` (400), `UNAUTHORIZED` (401), `FORBIDDEN` (403), `NOT_FOUND` (404), `QR_NOT_FOUND` (404), `PHONE_ALREADY_EXISTS` (409), `QR_PAUSED` (409), `INVALID_IMAGE` (400), `FILE_TOO_LARGE` (413), `RATE_LIMITED` (429).
+`VALIDATION_ERROR` (400), `UNAUTHORIZED` (401), `FORBIDDEN` (403), `NOT_FOUND` (404), `QR_NOT_FOUND` (404), `PHONE_ALREADY_EXISTS` (409), `EMAIL_ALREADY_EXISTS` (409), `EMAIL_AMBIGUOUS` (409), `CONFLICT` (409), `QR_PAUSED` (409), `INVALID_IMAGE` (400), `UPLOAD_ERROR` (400), `FILE_TOO_LARGE` (413), `PAYLOAD_TOO_LARGE` (413), `RATE_LIMITED` (429), `TELEGRAM_NOT_CONFIGURED` (503).
 
 ---
 
@@ -72,13 +74,26 @@ Common error codes:
   - **200:** `AuthSuccessResponse` (`{ token, user }`)
 - `POST /api/auth/logout`
   - **200:** `{ ok: true }`
+- `POST /api/auth/firebase-login`
+  - **Body (JSON):** `{ idToken }` (Firebase Email Link ID token; requires verified email and `FIREBASE_PROJECT_ID`)
+  - Looks up the owner by linked `firebase_uid` first, then by normalized email (case-insensitive; ambiguous duplicate emails return `409 EMAIL_AMBIGUOUS`). Binds `firebase_uid` on first login.
+  - **200:** `AuthSuccessResponse` (`{ token, user }`)
+  - **404:** `USER_NOT_FOUND`; **401/400:** token verification failure
 - `GET /api/auth/me` *(Auth required)*
   - **200:** `{ user: OwnerProfile }`
 - `PATCH /api/auth/preferences` *(Auth required)*
   - **Body (JSON):** `{ name?, email?, telegramChatId?, notifyTelegram?, notifyEmail?, notifyInApp? }`
   - **200:** `{ user: OwnerProfile }`
 - `POST /api/auth/telegram/link-code` *(Auth required)*
+  - Generates a short-lived (15 min) `LINK-<16 hex>` code, or resolves the bot username via Telegram `getMe` when only `TELEGRAM_BOT_TOKEN` is set.
   - **200:** `TelegramLinkCodeResponse` (`{ linkCode, expiresAt, botUsername, deepLinkUrl }`)
+  - **503:** `TELEGRAM_NOT_CONFIGURED` when neither `TELEGRAM_BOT_TOKEN` nor `TELEGRAM_BOT_USERNAME` is configured
+
+### G. Telegram Webhook Integration
+- `POST /api/integrations/telegram/webhook`
+  - Called by Telegram (not the frontend). If `TELEGRAM_WEBHOOK_SECRET` is set, requests must include the matching `X-Telegram-Bot-Api-Secret-Token` header (else `401`).
+  - Handles `/start [@BotName] LINK-<hex>` messages: binds `chat.id` to the owner's account (one chat → one account) and sends a confirmation message.
+  - Rate-limited per chat; always returns `200 { ok: true }` for non-secret errors so Telegram does not retry.
 
 ### D. Owner Vehicles & QR Management *(Auth required)*
 - `GET /api/vehicles`
@@ -133,8 +148,8 @@ Common error codes:
 ## 4. Required Frontend Routes (For OpenCode AI)
 
 1. `/` — Landing page explaining privacy-first parking QR + clear **"Generate Your QR"** CTA + Login option.
-2. `/create` — Self-service onboarding form (Name, Mobile Number, Password/PIN, Vehicle Number, Vehicle Label/Type, Vehicle Photo upload with preview) -> generates QR & opens Printable/Lamination Card Studio.
-3. `/login` — Owner login (Mobile Number + Password/PIN).
+2. `/create` — Auth-gated self-service vehicle setup (Vehicle Number, Vehicle Label/Type, Vehicle Photo upload with preview, privacy toggles) -> generates QR & opens Printable/Lamination Card Studio. New-owner sign-up (Mobile Number + Password/PIN + Name) happens on `/login`'s Sign up tab or through the atomic `POST /api/onboarding` API.
+3. `/login` — Owner login (Mobile Number + Password/PIN) plus Firebase Email Link login and Sign up tab.
 4. `/dashboard` — Owner vehicles list, add new vehicle, edit photo/privacy toggles, pause/resume QR, regenerate QR, Lamination Card Studio (high-res PNG / print-ready PDF download), and live Alert Inbox with 1-tap quick replies.
 5. `/v/:token` — **Mobile-first zero-login Scan Page**:
    - Shows car photo, masked plate, vehicle label, paused banner (if paused).

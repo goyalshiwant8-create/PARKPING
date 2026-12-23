@@ -86,8 +86,8 @@ export default function LandingPage() {
                   </Link>
                 </>
               ) : (
-                <Link to="/login" className={buttonClasses('primary', 'lg')}>
-                  Login to Generate QR
+                <Link to="/create" className={buttonClasses('primary', 'lg')}>
+                  Generate Your QR
                   <ArrowRight className="h-4 w-4" aria-hidden="true" />
                 </Link>
               )}
@@ -102,7 +102,7 @@ export default function LandingPage() {
             <div className="relative rotate-[2deg] transition-transform duration-500 hover:rotate-0">
               <StickerCard
                 vehicleLabel="White Swift Dzire"
-                publicTag="#PP-7K2M"
+                publicTag="PK-7K2M9A"
                 maskedPlate="DL •••• 34"
               />
             </div>

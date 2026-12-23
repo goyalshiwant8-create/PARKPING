@@ -25,6 +25,7 @@ import {
   parseFormBoolean,
   updateVehicleSchema,
 } from '../utils/validate.js';
+import { asyncHandler } from '../utils/asyncHandler.js';
 
 export function insertVehicleRecord(
   db: DatabaseSync,
@@ -110,7 +111,7 @@ export function createVehiclesRouter(db: DatabaseSync, config: AppConfig): Route
   router.post(
     '/',
     handleSinglePhotoUpload,
-    async (req: AuthenticatedRequest, res: Response) => {
+    asyncHandler<AuthenticatedRequest>(async (req, res) => {
       const body = req.body as Record<string, unknown>;
       const parsed = createVehicleSchema.safeParse({
         plateNumber: body.plateNumber,
@@ -165,7 +166,7 @@ export function createVehiclesRouter(db: DatabaseSync, config: AppConfig): Route
         await deleteVehiclePhotoFile(config.uploadDir, savedPhotoFilename);
         throw err;
       }
-    }
+    })
   );
 
   router.get('/:id', (req: AuthenticatedRequest, res: Response) => {
@@ -236,7 +237,7 @@ export function createVehiclesRouter(db: DatabaseSync, config: AppConfig): Route
   router.post(
     '/:id/photo',
     handleSinglePhotoUpload,
-    async (req: AuthenticatedRequest, res: Response) => {
+    asyncHandler<AuthenticatedRequest>(async (req, res) => {
       const existing = getOwnedVehicle(db, String(req.params.id), req.authUser!.id);
       if (!existing) {
         res.status(404).json({
@@ -280,27 +281,30 @@ export function createVehiclesRouter(db: DatabaseSync, config: AppConfig): Route
       await deleteVehiclePhotoFile(config.uploadDir, existing.photo_filename);
       const updated = getOwnedVehicle(db, existing.id, req.authUser!.id)!;
       res.status(200).json({ vehicle: toOwnerVehicle(updated) });
-    }
+    })
   );
 
-  router.delete('/:id/photo', async (req: AuthenticatedRequest, res: Response) => {
-    const existing = getOwnedVehicle(db, String(req.params.id), req.authUser!.id);
-    if (!existing) {
-      res.status(404).json({
-        error: { code: 'NOT_FOUND', message: 'Vehicle not found' },
-      });
-      return;
-    }
+  router.delete(
+    '/:id/photo',
+    asyncHandler<AuthenticatedRequest>(async (req, res) => {
+      const existing = getOwnedVehicle(db, String(req.params.id), req.authUser!.id);
+      if (!existing) {
+        res.status(404).json({
+          error: { code: 'NOT_FOUND', message: 'Vehicle not found' },
+        });
+        return;
+      }
 
-    const now = new Date().toISOString();
-    db.prepare(
-      'UPDATE vehicles SET photo_filename = NULL, updated_at = ? WHERE id = ? AND user_id = ?'
-    ).run(now, existing.id, req.authUser!.id);
-    await deleteVehiclePhotoFile(config.uploadDir, existing.photo_filename);
+      const now = new Date().toISOString();
+      db.prepare(
+        'UPDATE vehicles SET photo_filename = NULL, updated_at = ? WHERE id = ? AND user_id = ?'
+      ).run(now, existing.id, req.authUser!.id);
+      await deleteVehiclePhotoFile(config.uploadDir, existing.photo_filename);
 
-    const updated = getOwnedVehicle(db, existing.id, req.authUser!.id)!;
-    res.status(200).json({ vehicle: toOwnerVehicle(updated) });
-  });
+      const updated = getOwnedVehicle(db, existing.id, req.authUser!.id)!;
+      res.status(200).json({ vehicle: toOwnerVehicle(updated) });
+    })
+  );
 
   router.post('/:id/regenerate-qr', (req: AuthenticatedRequest, res: Response) => {
     const existing = getOwnedVehicle(db, String(req.params.id), req.authUser!.id);
@@ -321,61 +325,67 @@ export function createVehiclesRouter(db: DatabaseSync, config: AppConfig): Route
     res.status(200).json({ vehicle: toOwnerVehicle(updated) });
   });
 
-  router.delete('/:id', async (req: AuthenticatedRequest, res: Response) => {
-    const existing = getOwnedVehicle(db, String(req.params.id), req.authUser!.id);
-    if (!existing) {
-      res.status(404).json({
-        error: { code: 'NOT_FOUND', message: 'Vehicle not found' },
+  router.delete(
+    '/:id',
+    asyncHandler<AuthenticatedRequest>(async (req, res) => {
+      const existing = getOwnedVehicle(db, String(req.params.id), req.authUser!.id);
+      if (!existing) {
+        res.status(404).json({
+          error: { code: 'NOT_FOUND', message: 'Vehicle not found' },
+        });
+        return;
+      }
+
+      db.prepare('DELETE FROM vehicles WHERE id = ? AND user_id = ?').run(
+        existing.id,
+        req.authUser!.id
+      );
+      await deleteVehiclePhotoFile(config.uploadDir, existing.photo_filename);
+      res.status(200).json({ ok: true });
+    })
+  );
+
+  router.get(
+    '/:id/qr',
+    asyncHandler<AuthenticatedRequest>(async (req, res) => {
+      const existing = getOwnedVehicle(db, String(req.params.id), req.authUser!.id);
+      if (!existing) {
+        res.status(404).json({
+          error: { code: 'NOT_FOUND', message: 'Vehicle not found' },
+        });
+        return;
+      }
+
+      const scanPath = `/v/${existing.qr_token}`;
+      const origin = resolveOrigin(req.query.origin, config.frontendOrigin);
+      const scanUrl = `${origin}${scanPath}`;
+
+      const qrSvg = await QRCode.toString(scanUrl, {
+        type: 'svg',
+        margin: 2,
+        errorCorrectionLevel: 'M',
       });
-      return;
-    }
 
-    db.prepare('DELETE FROM vehicles WHERE id = ? AND user_id = ?').run(
-      existing.id,
-      req.authUser!.id
-    );
-    await deleteVehiclePhotoFile(config.uploadDir, existing.photo_filename);
-    res.status(200).json({ ok: true });
-  });
+      if (req.query.format === 'svg') {
+        res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+        res.status(200).send(qrSvg);
+        return;
+      }
 
-  router.get('/:id/qr', async (req: AuthenticatedRequest, res: Response) => {
-    const existing = getOwnedVehicle(db, String(req.params.id), req.authUser!.id);
-    if (!existing) {
-      res.status(404).json({
-        error: { code: 'NOT_FOUND', message: 'Vehicle not found' },
+      const qrDataUrl = await QRCode.toDataURL(scanUrl, {
+        width: 512,
+        margin: 2,
+        errorCorrectionLevel: 'M',
       });
-      return;
-    }
 
-    const scanPath = `/v/${existing.qr_token}`;
-    const origin = resolveOrigin(req.query.origin, config.frontendOrigin);
-    const scanUrl = `${origin}${scanPath}`;
-
-    const qrSvg = await QRCode.toString(scanUrl, {
-      type: 'svg',
-      margin: 2,
-      errorCorrectionLevel: 'M',
-    });
-
-    if (req.query.format === 'svg') {
-      res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
-      res.status(200).send(qrSvg);
-      return;
-    }
-
-    const qrDataUrl = await QRCode.toDataURL(scanUrl, {
-      width: 512,
-      margin: 2,
-      errorCorrectionLevel: 'M',
-    });
-
-    res.status(200).json({
-      scanUrl,
-      scanPath,
-      qrSvg,
-      qrDataUrl,
-    });
-  });
+      res.status(200).json({
+        scanUrl,
+        scanPath,
+        qrSvg,
+        qrDataUrl,
+      });
+    })
+  );
 
   return router;
 }

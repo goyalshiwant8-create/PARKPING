@@ -5,10 +5,13 @@ export interface AppConfig {
   port: number;
   frontendOrigin: string;
   sessionSecret: string;
+  cookieSecure: boolean;
+  trustProxy: boolean | number | string;
   dbPath: string;
   uploadDir: string;
   telegramBotToken: string | null;
   telegramBotUsername: string | null;
+  telegramWebhookSecret: string | null;
   smtpHost: string | null;
   smtpPort: number;
   smtpSecure: boolean;
@@ -20,6 +23,22 @@ export interface AppConfig {
   firebasePrivateKey: string | null;
   scanAlertLimitPerWindow: number;
   scanAlertWindowMs: number;
+}
+
+/** Parses Express' `trust proxy` setting from an env value. Defaults to 1 reverse proxy hop. */
+function parseTrustProxy(raw: string | undefined): boolean | number | string {
+  const value = raw?.trim();
+  if (!value) return 1;
+  const lower = value.toLowerCase();
+  if (lower === 'false' || value === '0') return false;
+  if (lower === 'true') return true;
+  if (/^\d+$/.test(value)) return Number(value);
+  return value;
+}
+
+function normalizeBotUsername(raw: string | undefined): string | null {
+  const cleaned = raw?.trim().replace(/^@+/, '');
+  return cleaned || null;
 }
 
 function loadLocalEnv(): void {
@@ -35,15 +54,31 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   const port = Number(process.env.PORT ?? 4000);
   const smtpPort = Number(process.env.SMTP_PORT ?? 587);
 
+  if (
+    process.env.NODE_ENV === 'production' &&
+    !process.env.SESSION_SECRET &&
+    !overrides.sessionSecret
+  ) {
+    console.warn(
+      '[ParkPing] WARNING: SESSION_SECRET is not set. Using the insecure built-in development secret.'
+    );
+  }
+
   return {
     port: Number.isFinite(port) ? port : 4000,
     frontendOrigin: process.env.FRONTEND_ORIGIN ?? 'http://localhost:5173',
     sessionSecret:
       process.env.SESSION_SECRET ?? 'dev-only-parkping-secret-change-in-prod-32bytes',
+    cookieSecure:
+      process.env.COOKIE_SECURE !== undefined
+        ? process.env.COOKIE_SECURE.trim().toLowerCase() === 'true'
+        : process.env.NODE_ENV === 'production',
+    trustProxy: parseTrustProxy(process.env.TRUST_PROXY),
     dbPath: path.resolve(process.cwd(), process.env.DB_PATH ?? './data/parkping.sqlite'),
     uploadDir: path.resolve(process.cwd(), process.env.UPLOAD_DIR ?? './uploads'),
     telegramBotToken: process.env.TELEGRAM_BOT_TOKEN?.trim() || null,
-    telegramBotUsername: process.env.TELEGRAM_BOT_USERNAME?.trim() || null,
+    telegramBotUsername: normalizeBotUsername(process.env.TELEGRAM_BOT_USERNAME),
+    telegramWebhookSecret: process.env.TELEGRAM_WEBHOOK_SECRET?.trim() || null,
     smtpHost: process.env.SMTP_HOST?.trim() || null,
     smtpPort: Number.isFinite(smtpPort) ? smtpPort : 587,
     smtpSecure: process.env.SMTP_SECURE === 'true',

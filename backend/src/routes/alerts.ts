@@ -15,6 +15,7 @@ import {
   type AuthenticatedRequest,
 } from '../middleware/auth.js';
 import { verifySessionToken } from '../utils/crypto.js';
+import { SlidingWindowRateLimiter } from '../utils/rateLimit.js';
 import { QUICK_REPLY_LABELS, replyToAlertSchema } from '../utils/validate.js';
 
 function safeStringEqual(a: string, b: string): boolean {
@@ -24,9 +25,27 @@ function safeStringEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-export function createAlertsRouter(db: DatabaseSync, config: AppConfig): Router {
+export function createAlertsRouter(
+  db: DatabaseSync,
+  config: AppConfig,
+  replyLimiter: SlidingWindowRateLimiter
+): Router {
   const router = Router();
   const requireAuth = createAuthMiddleware(db, config);
+
+  const consumeReplyLimit = (req: Request, res: Response, scope: string): boolean => {
+    const limit = replyLimiter.consume(`${scope}:${req.ip || 'unknown'}`);
+    if (limit.allowed) return true;
+    res.setHeader('Retry-After', String(limit.retryAfterSeconds));
+    res.status(429).json({
+      error: {
+        code: 'RATE_LIMITED',
+        message: 'Too many reply attempts. Please wait a moment and try again.',
+        details: { retryAfterSeconds: limit.retryAfterSeconds },
+      },
+    });
+    return false;
+  };
 
   router.get('/', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     const vehicleId =
@@ -69,6 +88,8 @@ export function createAlertsRouter(db: DatabaseSync, config: AppConfig): Router 
   });
 
   router.get('/reply-preview', (req: Request, res: Response) => {
+    if (!consumeReplyLimit(req, res, 'preview')) return;
+
     const replyToken =
       typeof req.query.replyToken === 'string' ? req.query.replyToken.trim() : '';
 
@@ -101,6 +122,8 @@ export function createAlertsRouter(db: DatabaseSync, config: AppConfig): Router 
   });
 
   router.post('/:alertId/reply', (req: Request, res: Response) => {
+    if (!consumeReplyLimit(req, res, 'reply')) return;
+
     const parsed = replyToAlertSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({

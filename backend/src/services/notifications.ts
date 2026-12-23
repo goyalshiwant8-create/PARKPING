@@ -4,6 +4,7 @@ import type { AppConfig } from '../config.js';
 import type { AlertRow, UserRow, VehicleRow } from '../db.js';
 import { maskPlate } from '../utils/crypto.js';
 import { PRESET_REASONS } from '../utils/validate.js';
+import { sendTelegramMessage } from './telegram.js';
 
 export interface NotificationDispatchInput {
   config: AppConfig;
@@ -26,7 +27,8 @@ function escapeHtml(text: string): string {
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;');
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
 }
 
 export const defaultNotificationDispatcher: NotificationDispatcher = async ({
@@ -48,34 +50,23 @@ export const defaultNotificationDispatcher: NotificationDispatcher = async ({
 
   // 1. Telegram Bot relay (100% free & instant)
   if (config.telegramBotToken && owner.notify_telegram === 1 && owner.telegram_chat_id) {
+    // HTML parse mode: every dynamic value must be escaped or Telegram rejects
+    // the message with "can't parse entities" (bold/underscores in labels, etc.).
     const lines = [
-      `🚗 *ParkPing Alert (${vehicle.public_tag})*`,
-      `Vehicle: *${vehicle.vehicle_label}* (${masked})`,
-      `Reason: ${reasonLabel}`,
+      `🚗 <b>ParkPing Alert (${escapeHtml(vehicle.public_tag)})</b>`,
+      `Vehicle: <b>${escapeHtml(vehicle.vehicle_label)}</b> (${escapeHtml(masked)})`,
+      `Reason: ${escapeHtml(reasonLabel)}`,
     ];
-    if (alert.message) lines.push(`Note: "${alert.message}"`);
-    if (alert.scanner_hint) lines.push(`Info: ${alert.scanner_hint}`);
-    lines.push('', `Quick Reply (no number shared): ${replyUrl}`);
+    if (alert.message) lines.push(`Note: "${escapeHtml(alert.message)}"`);
+    if (alert.scanner_hint) lines.push(`Info: ${escapeHtml(alert.scanner_hint)}`);
+    lines.push('', `Quick Reply (no number shared): ${escapeHtml(replyUrl)}`);
 
-    try {
-      const resp = await fetch(
-        `https://api.telegram.org/bot${config.telegramBotToken}/sendMessage`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            chat_id: owner.telegram_chat_id,
-            text: lines.join('\n'),
-            parse_mode: 'Markdown',
-          }),
-        }
-      );
-      if (resp.ok) {
-        channels.push('telegram');
-      }
-    } catch (err) {
-      console.error('[ParkPing] Telegram dispatch failed:', err);
-    }
+    const sent = await sendTelegramMessage(
+      config,
+      owner.telegram_chat_id,
+      lines.join('\n')
+    );
+    if (sent) channels.push('telegram');
   }
 
   // 2. Email SMTP relay (fallback or parallel)
@@ -98,10 +89,11 @@ export const defaultNotificationDispatcher: NotificationDispatcher = async ({
         ? `<p><strong>Hint:</strong> ${escapeHtml(alert.scanner_hint)}</p>`
         : '';
 
+      const safeSubjectVehicle = vehicle.vehicle_label.replace(/[\r\n]+/g, ' ').trim();
       await transporter.sendMail({
         from: config.smtpFrom,
         to: owner.email,
-        subject: `[ParkPing] Urgent parking notice for ${vehicle.vehicle_label} (${masked})`,
+        subject: `[ParkPing] Urgent parking notice for ${safeSubjectVehicle} (${masked})`,
         text: [
           `ParkPing Alert for ${vehicle.vehicle_label} (${masked})`,
           `Reason: ${reasonLabel}`,
@@ -119,9 +111,13 @@ export const defaultNotificationDispatcher: NotificationDispatcher = async ({
             ${safeMsg}
             ${safeHint}
             <p style="margin-top: 20px;">
-              <a href="${escapeHtml(replyUrl)}" style="background:#111827;color:#fff;padding:10px 16px;border-radius:6px;text-decoration:none;">
+              <a href="${escapeHtml(replyUrl)}" style="display:inline-block;background-color:#166534;color:#ffffff;font-weight:700;padding:12px 20px;border-radius:8px;text-decoration:none;">
                 Send Quick Reply
               </a>
+            </p>
+            <p style="font-size: 12px; color: #4b5563; word-break: break-all;">
+              Button not working? Open this link:<br />
+              <a href="${escapeHtml(replyUrl)}" style="color:#166534;">${escapeHtml(replyUrl)}</a>
             </p>
             <p style="font-size: 12px; color: #6b7280;">Your mobile number and email remain completely private.</p>
           </div>

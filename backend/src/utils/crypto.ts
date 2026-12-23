@@ -80,11 +80,12 @@ export function generateOpaqueToken(byteLength = 16): string {
 }
 
 export function generatePublicTag(): string {
-  return `PK-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+  return `PK-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
 }
 
 export function generateLinkCode(): string {
-  return `LINK-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+  // 8 random bytes (64 bits) so the unauthenticated webhook cannot be brute-forced.
+  return `LINK-${crypto.randomBytes(8).toString('hex').toUpperCase()}`;
 }
 
 export function normalizePhone(raw: string): string | null {

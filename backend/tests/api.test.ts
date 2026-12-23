@@ -425,4 +425,49 @@ describe('ParkPing Backend Privacy & API Suite', () => {
     const meJson = (await meRes.json()) as { user: { telegramLinked: boolean } };
     assert.equal(meJson.user.telegramLinked, true);
   });
+
+  it('rejects duplicate emails and does not burn alert quota on invalid payloads', async () => {
+    const dupRes = await fetch(`${harness.baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Duplicate Email User',
+        phone: '9123456780',
+        password: 'pass1234',
+        email: 'RAHUL.PRIVATE@example.com',
+      }),
+    });
+    assert.equal(dupRes.status, 409);
+    const dupJson = (await dupRes.json()) as { error: { code: string } };
+    assert.equal(dupJson.error.code, 'EMAIL_ALREADY_EXISTS');
+
+    const loginRes = await fetch(`${harness.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: '9876543210', password: 'pin9876' }),
+    });
+    const { token } = (await loginRes.json()) as { token: string };
+    const listRes = await fetch(`${harness.baseUrl}/api/vehicles`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const listJson = (await listRes.json()) as { vehicles: Array<{ qrToken: string }> };
+    const { qrToken } = listJson.vehicles[0]!;
+
+    // Malformed payloads must be rejected before consuming the 3-alert quota.
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const badRes = await fetch(`${harness.baseUrl}/api/scan/${qrToken}/alert`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reasonCode: 'not-a-real-reason' }),
+      });
+      assert.equal(badRes.status, 400);
+    }
+
+    const okRes = await fetch(`${harness.baseUrl}/api/scan/${qrToken}/alert`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reasonCode: 'lights_on' }),
+    });
+    assert.equal(okRes.status, 201);
+  });
 });

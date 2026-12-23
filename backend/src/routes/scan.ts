@@ -10,7 +10,9 @@ import {
   type UserRow,
   type VehicleRow,
 } from '../db.js';
+import type { NotificationChannel } from '../../../shared/types.js';
 import type { NotificationDispatcher } from '../services/notifications.js';
+import { asyncHandler } from '../utils/asyncHandler.js';
 import { generateOpaqueToken } from '../utils/crypto.js';
 import { SlidingWindowRateLimiter } from '../utils/rateLimit.js';
 import { createScanAlertSchema } from '../utils/validate.js';
@@ -55,121 +57,130 @@ export function createScanRouter(
     res.status(200).json(toPublicScanVehicle(row, row.owner_name));
   });
 
-  router.post('/:token/alert', async (req: Request, res: Response) => {
-    const token = String(req.params.token);
-    const vehicle = db
-      .prepare('SELECT * FROM vehicles WHERE qr_token = ?')
-      .get(token) as VehicleRow | undefined;
+  router.post(
+    '/:token/alert',
+    asyncHandler(async (req: Request, res: Response) => {
+      const token = String(req.params.token);
+      const parsed = createScanAlertSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: {
+            code: 'VALIDATION_ERROR',
+            message: parsed.error.issues[0]?.message ?? 'Invalid alert payload',
+            details: parsed.error.flatten(),
+          },
+        });
+        return;
+      }
 
-    if (!vehicle) {
-      res.status(404).json({
-        error: {
-          code: 'QR_NOT_FOUND',
-          message: 'This parking QR code is invalid or has been replaced.',
-        },
-      });
-      return;
-    }
+      const vehicle = db
+        .prepare('SELECT * FROM vehicles WHERE qr_token = ?')
+        .get(token) as VehicleRow | undefined;
 
-    if (vehicle.is_active !== 1) {
-      res.status(409).json({
-        error: {
-          code: 'QR_PAUSED',
-          message:
-            vehicle.paused_message ||
-            'The vehicle owner has temporarily paused alerts for this QR code.',
-        },
-      });
-      return;
-    }
+      if (!vehicle) {
+        res.status(404).json({
+          error: {
+            code: 'QR_NOT_FOUND',
+            message: 'This parking QR code is invalid or has been replaced.',
+          },
+        });
+        return;
+      }
 
-    const clientIp = req.ip || 'unknown';
-    const perVehicleLimit = scanLimiter.consume(`${clientIp}:${token}`);
-    const globalLimit = globalIpLimiter.consume(`global:${clientIp}`);
-    if (!perVehicleLimit.allowed || !globalLimit.allowed) {
-      const retryAfterSeconds = Math.max(
-        perVehicleLimit.retryAfterSeconds,
-        globalLimit.retryAfterSeconds
+      if (vehicle.is_active !== 1) {
+        res.status(409).json({
+          error: {
+            code: 'QR_PAUSED',
+            message:
+              vehicle.paused_message ||
+              'The vehicle owner has temporarily paused alerts for this QR code.',
+          },
+        });
+        return;
+      }
+
+      const clientIp = req.ip || 'unknown';
+      const perVehicleLimit = scanLimiter.consume(`${clientIp}:${token}`);
+      const globalLimit = globalIpLimiter.consume(`global:${clientIp}`);
+      if (!perVehicleLimit.allowed || !globalLimit.allowed) {
+        const retryAfterSeconds = Math.max(
+          perVehicleLimit.retryAfterSeconds,
+          globalLimit.retryAfterSeconds
+        );
+        res.setHeader('Retry-After', String(retryAfterSeconds));
+        res.status(429).json({
+          error: {
+            code: 'RATE_LIMITED',
+            message: `Too many alerts sent recently. Please wait ${retryAfterSeconds} seconds before sending another alert.`,
+            details: { retryAfterSeconds },
+          },
+        });
+        return;
+      }
+
+      const owner = db
+        .prepare('SELECT * FROM users WHERE id = ?')
+        .get(vehicle.user_id) as UserRow | undefined;
+      if (!owner) {
+        res.status(404).json({
+          error: { code: 'QR_NOT_FOUND', message: 'Vehicle owner account not found' },
+        });
+        return;
+      }
+
+      const alertId = crypto.randomUUID();
+      const scannerViewToken = generateOpaqueToken(16);
+      const ownerReplyToken = generateOpaqueToken(18);
+      const now = new Date().toISOString();
+
+      db.prepare(
+        `INSERT INTO alerts (
+          id, vehicle_id, reason_code, message, scanner_hint, status,
+          quick_reply_code, owner_reply_text, scanner_view_token, owner_reply_token,
+          delivery_channels_json, created_at, replied_at
+        ) VALUES (?, ?, ?, ?, ?, 'sent', NULL, NULL, ?, ?, '["in_app"]', ?, NULL)`
+      ).run(
+        alertId,
+        vehicle.id,
+        parsed.data.reasonCode,
+        parsed.data.message ?? null,
+        parsed.data.scannerHint ?? null,
+        scannerViewToken,
+        ownerReplyToken,
+        now
       );
-      res.setHeader('Retry-After', String(retryAfterSeconds));
-      res.status(429).json({
-        error: {
-          code: 'RATE_LIMITED',
-          message: `Too many alerts sent recently. Please wait ${retryAfterSeconds} seconds before sending another alert.`,
-          details: { retryAfterSeconds },
-        },
+
+      const insertedAlert = db
+        .prepare('SELECT * FROM alerts WHERE id = ?')
+        .get(alertId) as unknown as AlertRow;
+
+      // Notification failures must never lose the saved alert or fail the scanner request.
+      let deliveryChannels: NotificationChannel[] = ['in_app'];
+      try {
+        deliveryChannels = await dispatcher({
+          config,
+          owner,
+          vehicle,
+          alert: insertedAlert,
+        });
+      } catch (err) {
+        console.error('[ParkPing] Notification dispatch failed:', err);
+      }
+
+      db.prepare('UPDATE alerts SET delivery_channels_json = ? WHERE id = ?').run(
+        JSON.stringify(deliveryChannels),
+        alertId
+      );
+
+      res.status(201).json({
+        alertId,
+        scannerViewToken,
+        status: 'sent',
+        deliveryChannels,
+        createdAt: now,
       });
-      return;
-    }
-
-    const parsed = createScanAlertSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({
-        error: {
-          code: 'VALIDATION_ERROR',
-          message: parsed.error.issues[0]?.message ?? 'Invalid alert payload',
-          details: parsed.error.flatten(),
-        },
-      });
-      return;
-    }
-
-    const owner = db
-      .prepare('SELECT * FROM users WHERE id = ?')
-      .get(vehicle.user_id) as UserRow | undefined;
-    if (!owner) {
-      res.status(404).json({
-        error: { code: 'QR_NOT_FOUND', message: 'Vehicle owner account not found' },
-      });
-      return;
-    }
-
-    const alertId = crypto.randomUUID();
-    const scannerViewToken = generateOpaqueToken(16);
-    const ownerReplyToken = generateOpaqueToken(18);
-    const now = new Date().toISOString();
-
-    db.prepare(
-      `INSERT INTO alerts (
-        id, vehicle_id, reason_code, message, scanner_hint, status,
-        quick_reply_code, owner_reply_text, scanner_view_token, owner_reply_token,
-        delivery_channels_json, created_at, replied_at
-      ) VALUES (?, ?, ?, ?, ?, 'sent', NULL, NULL, ?, ?, '["in_app"]', ?, NULL)`
-    ).run(
-      alertId,
-      vehicle.id,
-      parsed.data.reasonCode,
-      parsed.data.message ?? null,
-      parsed.data.scannerHint ?? null,
-      scannerViewToken,
-      ownerReplyToken,
-      now
-    );
-
-    const insertedAlert = db
-      .prepare('SELECT * FROM alerts WHERE id = ?')
-      .get(alertId) as unknown as AlertRow;
-
-    const deliveryChannels = await dispatcher({
-      config,
-      owner,
-      vehicle,
-      alert: insertedAlert,
-    });
-
-    db.prepare('UPDATE alerts SET delivery_channels_json = ? WHERE id = ?').run(
-      JSON.stringify(deliveryChannels),
-      alertId
-    );
-
-    res.status(201).json({
-      alertId,
-      scannerViewToken,
-      status: 'sent',
-      deliveryChannels,
-      createdAt: now,
-    });
-  });
+    })
+  );
 
   router.get('/:token/alerts/:alertId', (req: Request, res: Response) => {
     const token = String(req.params.token);

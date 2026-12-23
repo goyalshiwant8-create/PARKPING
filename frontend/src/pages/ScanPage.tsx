@@ -20,7 +20,7 @@ import type {
   PublicAlertStatus,
   PublicScanVehicle,
 } from '../lib/types';
-import { api, errorMessage, isApiError } from '../lib/api';
+import { api, assetUrl, errorMessage, isApiError } from '../lib/api';
 import {
   CHANNEL_LABEL,
   REASON_META,
@@ -361,7 +361,7 @@ export default function ScanPage() {
                 <div className="relative aspect-[16/10] overflow-hidden bg-gradient-to-br from-mint-100 via-cream to-sand">
                   {vehicle.photoUrl && !photoFailed ? (
                     <img
-                      src={vehicle.photoUrl}
+                      src={assetUrl(vehicle.photoUrl)}
                       alt={vehicle.vehicleLabel}
                       className="h-full w-full object-cover"
                       onError={() => setPhotoFailed(true)}

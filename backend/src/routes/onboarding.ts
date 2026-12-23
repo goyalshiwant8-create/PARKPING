@@ -12,6 +12,7 @@ import {
   sanitizeAndSaveVehiclePhoto,
 } from '../utils/image.js';
 import { SlidingWindowRateLimiter } from '../utils/rateLimit.js';
+import { asyncHandler } from '../utils/asyncHandler.js';
 import {
   createVehicleSchema,
   parseFormBoolean,
@@ -30,7 +31,7 @@ export function createOnboardingRouter(
   router.post(
     '/',
     handleSinglePhotoUpload,
-    async (req: Request, res: Response) => {
+    asyncHandler(async (req: Request, res: Response) => {
       const clientIp = req.ip || 'unknown';
       const limit = authLimiter.consume(`onboarding:${clientIp}`);
       if (!limit.allowed) {
@@ -142,7 +143,7 @@ export function createOnboardingRouter(
         db.exec('COMMIT');
 
         const token = signSessionToken(userRow.id, config.sessionSecret);
-        res.cookie(SESSION_COOKIE_NAME, token, sessionCookieOptions());
+        res.cookie(SESSION_COOKIE_NAME, token, sessionCookieOptions(config.cookieSecure));
         res.status(201).json({
           token,
           user: toOwnerProfile(userRow),
@@ -163,7 +164,7 @@ export function createOnboardingRouter(
           },
         });
       }
-    }
+    })
   );
 
   return router;

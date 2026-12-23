@@ -353,6 +353,7 @@ interface ModalProps {
   footer?: ReactNode;
   size?: keyof typeof MODAL_SIZES;
   closeOnBackdrop?: boolean;
+  closeOnEscape?: boolean;
   hideHeader?: boolean;
 }
 
@@ -365,16 +366,21 @@ export function Modal({
   footer,
   size = 'md',
   closeOnBackdrop = true,
+  closeOnEscape = true,
   hideHeader = false,
 }: ModalProps) {
   const titleId = useId();
   const descriptionId = useId();
   const panelRef = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
+  const closeOnEscapeRef = useRef(closeOnEscape);
+  const closeOnBackdropRef = useRef(closeOnBackdrop);
 
   useEffect(() => {
     onCloseRef.current = onClose;
-  }, [onClose]);
+    closeOnEscapeRef.current = closeOnEscape;
+    closeOnBackdropRef.current = closeOnBackdrop;
+  }, [onClose, closeOnEscape, closeOnBackdrop]);
 
   useEffect(() => {
     if (!open) return;
@@ -382,7 +388,7 @@ export function Modal({
     document.body.style.overflow = 'hidden';
 
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onCloseRef.current();
+      if (event.key === 'Escape' && closeOnEscapeRef.current) onCloseRef.current();
     };
     document.addEventListener('keydown', onKeyDown);
 
@@ -480,6 +486,7 @@ export function ConfirmDialog({
       title={title}
       size="sm"
       closeOnBackdrop={!loading}
+      closeOnEscape={!loading}
       footer={
         <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
           <Button variant="secondary" onClick={onClose} disabled={loading} fullWidth>
