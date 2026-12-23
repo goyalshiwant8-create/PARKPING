@@ -86,6 +86,7 @@ export default function LoginPage() {
   const [email, setEmail] = useState(() => getStoredSignInEmail() ?? '');
   const [linkSentTo, setLinkSentTo] = useState<string | null>(null);
   const [pastedLink, setPastedLink] = useState('');
+  const [showPasteBox, setShowPasteBox] = useState(false);
   const [verifyingLink, setVerifyingLink] = useState(false);
   const [needsEmailConfirm, setNeedsEmailConfirm] = useState(false);
 
@@ -451,6 +452,50 @@ export default function LoginPage() {
                     >
                       {needsEmailConfirm ? 'Verify & login' : 'Send login link'}
                     </Button>
+
+                    {!needsEmailConfirm && isFirebaseConfigured ? (
+                      <div className="pt-1 text-center">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowPasteBox((v) => !v);
+                            setError(null);
+                          }}
+                          className="text-xs font-semibold text-pine underline underline-offset-2 hover:text-pine-dark"
+                        >
+                          {showPasteBox
+                            ? 'Hide paste link box'
+                            : 'Already got Gmail link? Paste it here'}
+                        </button>
+                        {showPasteBox ? (
+                          <div className="mt-3 space-y-2.5 text-left">
+                            <TextInput
+                              type="url"
+                              value={pastedLink}
+                              onChange={(e) => setPastedLink(e.target.value)}
+                              placeholder="Paste full Gmail link here"
+                              disabled={submitting || verifyingLink}
+                            />
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              fullWidth
+                              loading={verifyingLink}
+                              disabled={submitting || verifyingLink || !pastedLink.trim()}
+                              onClick={() => {
+                                if (!isValidEmail(email)) {
+                                  setError('Enter the same email address above first.');
+                                  return;
+                                }
+                                void finishFirebaseLinkVerification(email, pastedLink.trim());
+                              }}
+                            >
+                              Verify pasted link
+                            </Button>
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null}
                   </form>
                 )}
               </div>

@@ -72,7 +72,11 @@ export async function verifyFirebaseIdToken(
   let decoded: DecodedIdToken;
   try {
     decoded = await auth.verifyIdToken(idToken);
-  } catch {
+  } catch (err) {
+    console.error(
+      '[ParkPing] Firebase verifyIdToken failed:',
+      err instanceof Error ? err.message : err
+    );
     throw Object.assign(
       new Error('Invalid or expired Firebase verification token. Please request a new email link.'),
       { code: 'INVALID_FIREBASE_TOKEN', status: 401 }

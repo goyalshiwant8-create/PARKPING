@@ -443,7 +443,9 @@ export function SettingsPanel() {
                 <dt className="text-[10px] font-bold uppercase tracking-[0.14em] text-ink-muted">
                   Mobile
                 </dt>
-                <dd className="truncate font-mono text-sm font-semibold text-ink">{user.phone}</dd>
+                <dd className="truncate font-mono text-sm font-semibold text-ink">
+                  {user.phone.startsWith('email:') ? 'Not added' : user.phone}
+                </dd>
               </div>
             </div>
             <div className="flex items-center gap-3">

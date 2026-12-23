@@ -291,18 +291,37 @@ export function createAuthRouter(
         }
 
         if (!userRow) {
-          res.status(404).json({
-            error: {
-              code: 'USER_NOT_FOUND',
-              message:
-                'No ParkPing account is linked to this email address yet. Create your QR first or log in with your mobile number and add this email in Settings.',
-            },
-          });
-          return;
-        }
+          // Auto-create a verified ParkPing account on first Firebase Email Link login
+          // so new Gmail users don't get stuck on a 404 before they can create a QR.
+          const normalizedFirebaseEmail = normalizeEmail(identity.email);
+          const id = crypto.randomUUID();
+          const now = new Date().toISOString();
+          const defaultName =
+            normalizedFirebaseEmail?.split('@')[0]?.replace(/[._-]+/g, ' ').trim().slice(0, 60) ||
+            'ParkPing Owner';
+          const placeholderPhone = `email:${identity.uid.slice(0, 16)}`;
+          const randomPasswordHash = hashPassword(crypto.randomBytes(24).toString('hex'));
 
-        // Bind firebase_uid on first successful Firebase Email Link login.
-        if (!userRow.firebase_uid) {
+          db.prepare(
+            `INSERT INTO users (
+              id, name, phone, email, firebase_uid, password_hash, telegram_chat_id,
+              notify_telegram, notify_email, notify_in_app, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, NULL, 1, 1, 1, ?)`
+          ).run(
+            id,
+            defaultName.charAt(0).toUpperCase() + defaultName.slice(1),
+            placeholderPhone,
+            normalizedFirebaseEmail,
+            identity.uid,
+            randomPasswordHash,
+            now
+          );
+
+          userRow = db
+            .prepare('SELECT * FROM users WHERE id = ?')
+            .get(id) as unknown as UserRow;
+        } else if (!userRow.firebase_uid) {
+          // Bind firebase_uid on first successful Firebase Email Link login.
           db.prepare('UPDATE users SET firebase_uid = ? WHERE id = ?').run(
             identity.uid,
             userRow.id

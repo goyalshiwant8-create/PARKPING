@@ -117,12 +117,14 @@ export default function DashboardPage() {
   }, []);
 
   useEffect(() => {
+    // While the alert inbox is open it polls itself and reports the unread count.
+    if (activeTab === 'alerts') return;
     void refreshUnread();
     const interval = window.setInterval(() => {
       if (!document.hidden) void refreshUnread();
     }, 30_000);
     return () => window.clearInterval(interval);
-  }, [refreshUnread]);
+  }, [refreshUnread, activeTab]);
 
   // Deep-link support: /dashboard?studio=<id> from onboarding and the card studio.
   useEffect(() => {
@@ -350,7 +352,11 @@ export default function DashboardPage() {
                 {user?.name ?? 'Owner'}
               </span>
               <span className="block truncate font-mono text-[10px] text-ink-muted">
-                {user?.phone ?? 'Loading…'}
+                {user?.phone
+                  ? user.phone.startsWith('email:')
+                    ? user.email ?? 'Email verified'
+                    : user.phone
+                  : 'Loading…'}
               </span>
             </span>
             <Settings className="h-4 w-4 shrink-0 text-ink-muted" aria-hidden="true" />
