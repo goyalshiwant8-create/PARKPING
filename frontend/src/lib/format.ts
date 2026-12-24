@@ -8,10 +8,6 @@ export function formatPlateInput(value: string): string {
     .slice(0, 20);
 }
 
-export function formatPhoneInput(value: string): string {
-  return value.replace(/[^0-9+\s-]/g, '').slice(0, 18);
-}
-
 /** A local-only preview of the privacy mask. The backend remains the source of truth. */
 export function previewMaskedPlate(plate: string): string {
   const clean = plate.trim().replace(/\s+/g, ' ');

@@ -8,10 +8,7 @@ import {
   EyeOff,
   Loader2,
   Lock,
-  Mail,
   ShieldCheck,
-  Smartphone,
-  UserPlus,
 } from 'lucide-react';
 import { api, errorMessage } from '../lib/api';
 import {
@@ -23,7 +20,7 @@ import {
   sendPasswordReset,
   signInWithEmailPassword,
 } from '../lib/firebase';
-import { firstName, formatPhoneInput } from '../lib/format';
+import { firstName } from '../lib/format';
 import { usePageTitle } from '../lib/usePageTitle';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
@@ -34,19 +31,19 @@ interface LoginLocationState {
   from?: string;
 }
 
-type AuthTab = 'email' | 'phone' | 'signup';
 type EmailMode = 'login' | 'register';
 type VerificationOrigin = 'login' | 'register';
 
-function isValidPhone(raw: string): boolean {
-  const cleaned = raw.trim().replace(/[\s\-().]/g, '');
-  if (!cleaned) return false;
-  const digits = cleaned.startsWith('+') ? cleaned.slice(1) : cleaned;
-  return /^\d{10,15}$/.test(digits);
-}
-
 function isValidEmail(raw: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(raw.trim());
+}
+
+function getRequestedEmailMode(search: string): EmailMode | null {
+  const params = new URLSearchParams(search);
+  const raw = (params.get('tab') ?? params.get('mode') ?? '').trim().toLowerCase();
+  if (raw === 'signup' || raw === 'register' || raw === 'create') return 'register';
+  if (raw === 'login' || raw === 'signin') return 'login';
+  return null;
 }
 
 function friendlyFirebaseError(err: unknown): string {
@@ -94,11 +91,10 @@ export default function LoginPage() {
   const navigate = useNavigate();
   const location = useLocation();
 
-  const [tab, setTab] = useState<AuthTab>('email');
-  const [emailMode, setEmailMode] = useState<EmailMode>('login');
+  const [emailMode, setEmailMode] = useState<EmailMode>(
+    () => getRequestedEmailMode(location.search) ?? 'login',
+  );
 
-  const [name, setName] = useState('');
-  const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [email, setEmail] = useState('');
@@ -113,6 +109,15 @@ export default function LoginPage() {
   const [error, setError] = useState<string | null>(null);
 
   const verificationCheckRef = useRef(false);
+
+  // Support links like /login?tab=signup or /login?mode=signup.
+  useEffect(() => {
+    const requested = getRequestedEmailMode(location.search);
+    if (!requested) return;
+    setEmailMode(requested);
+    setError(null);
+    setResetNotice(null);
+  }, [location.search]);
 
   const getDestination = useCallback(
     (fallback = '/dashboard') => {
@@ -145,71 +150,6 @@ export default function LoginPage() {
     },
     [getDestination, navigate, signIn, toast],
   );
-
-  const handlePhoneLogin = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (submitting) return;
-    if (!isValidPhone(phone)) {
-      setError('Enter a valid mobile number.');
-      return;
-    }
-    if (!password) {
-      setError('Enter your password or PIN.');
-      return;
-    }
-
-    setSubmitting(true);
-    setError(null);
-    try {
-      const response = await api.login({ phone: phone.trim(), password });
-      signIn(response.token, response.user);
-      toast(`Welcome back, ${firstName(response.user.name)}!`, 'success');
-      navigate(getDestination('/dashboard'), { replace: true });
-    } catch (err) {
-      setError(errorMessage(err, 'Invalid mobile number or password.'));
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleSignUp = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (submitting) return;
-    if (name.trim().length < 2) {
-      setError('Enter your name.');
-      return;
-    }
-    if (!isValidPhone(phone)) {
-      setError('Enter a valid mobile number (10–15 digits).');
-      return;
-    }
-    if (email.trim() && !isValidEmail(email)) {
-      setError('Enter a valid email address.');
-      return;
-    }
-    if (password.length < 4) {
-      setError('Password must be at least 4 characters.');
-      return;
-    }
-
-    setSubmitting(true);
-    setError(null);
-    try {
-      const response = await api.register({
-        name: name.trim(),
-        phone: phone.trim(),
-        password,
-        email: email.trim() || undefined,
-      });
-      signIn(response.token, response.user);
-      toast('Account created! Now generate your QR.', 'success');
-      navigate(getDestination('/create'), { replace: true });
-    } catch (err) {
-      setError(errorMessage(err, 'Could not create account.'));
-    } finally {
-      setSubmitting(false);
-    }
-  };
 
   const handleEmailAuth = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -283,7 +223,7 @@ export default function LoginPage() {
 
   // Auto-check verification status while the user is on the pending screen.
   useEffect(() => {
-    if (tab !== 'email' || !pendingVerificationEmail) return;
+    if (!pendingVerificationEmail) return;
     let cancelled = false;
 
     const check = async () => {
@@ -308,7 +248,7 @@ export default function LoginPage() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [finishFirebaseLogin, pendingVerificationEmail, tab, verificationOrigin]);
+  }, [finishFirebaseLogin, pendingVerificationEmail, verificationOrigin]);
 
   const handleResendVerification = async () => {
     if (resendingVerification || !pendingVerificationEmail) return;
@@ -359,29 +299,19 @@ export default function LoginPage() {
     }
   };
 
-  const switchTab = (next: AuthTab) => {
-    setTab(next);
-    setError(null);
-    setResetNotice(null);
-  };
-
   const switchEmailMode = (next: EmailMode) => {
     setEmailMode(next);
     setError(null);
     setResetNotice(null);
   };
 
-  const isCreatingEmailAccount = tab === 'email' && emailMode === 'register' && !pendingVerificationEmail;
-  const heading =
-    tab === 'signup' || isCreatingEmailAccount ? 'Create account' : 'Welcome back';
-  const subtitle =
-    tab === 'signup'
-      ? 'Sign up to generate your QR.'
-      : tab === 'email' && pendingVerificationEmail
-        ? 'Verify your email to finish.'
-        : isCreatingEmailAccount
-          ? 'Sign up with email and password.'
-          : 'Login required before generating QR.';
+  const isCreatingEmailAccount = emailMode === 'register' && !pendingVerificationEmail;
+  const heading = isCreatingEmailAccount ? 'Create account' : 'Welcome back';
+  const subtitle = pendingVerificationEmail
+    ? 'Verify your email to finish.'
+    : isCreatingEmailAccount
+      ? 'Sign up with email and password.'
+      : 'Login required before generating QR.';
 
   return (
     <div className="flex min-h-screen flex-col bg-cream">
@@ -426,394 +356,219 @@ export default function LoginPage() {
               </div>
             ) : null}
 
-            <div
-              role="tablist"
-              aria-label="Auth method"
-              className="mt-6 grid grid-cols-3 gap-1 rounded-2xl bg-cream p-1 ring-1 ring-inset ring-ink/[0.06]"
-            >
-              {[
-                { id: 'email' as const, label: 'Email', icon: Mail },
-                { id: 'phone' as const, label: 'Mobile', icon: Smartphone },
-                { id: 'signup' as const, label: 'Sign up', icon: UserPlus },
-              ].map((item) => {
-                const Icon = item.icon;
-                const active = tab === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    onClick={() => switchTab(item.id)}
-                    className={`flex items-center justify-center gap-1.5 rounded-xl px-2 py-2.5 text-xs font-bold transition-all duration-200 ${
-                      active
-                        ? 'bg-white text-pine shadow-sm ring-1 ring-ink/[0.06]'
-                        : 'text-ink-muted hover:text-ink'
-                    }`}
-                  >
-                    <Icon className="h-3.5 w-3.5" aria-hidden="true" />
-                    {item.label}
-                  </button>
-                );
-              })}
-            </div>
-
-            {tab === 'email' ? (
-              <div className="mt-5">
-                {pendingVerificationEmail ? (
-                  <div className="space-y-4">
-                    <div className="flex items-start gap-2.5 rounded-2xl border border-pine/20 bg-mint-50 p-4">
-                      <CheckCircle2
-                        className="mt-0.5 h-5 w-5 shrink-0 text-pine"
-                        aria-hidden="true"
-                      />
-                      <div className="space-y-1">
-                        <p className="text-sm font-bold text-ink">
-                          {verificationOrigin === 'register'
-                            ? 'Account created — verify your email'
-                            : 'Verify your email to continue'}
-                        </p>
-                        <p className="text-xs leading-5 text-ink-muted">
-                          {verificationOrigin === 'register' ? (
-                            <>
-                              We sent a verification link to{' '}
-                              <strong className="text-ink">{pendingVerificationEmail}</strong>. Open
-                              it, then tap “I&apos;ve verified — continue”.
-                            </>
-                          ) : (
-                            <>
-                              Your email{' '}
-                              <strong className="text-ink">{pendingVerificationEmail}</strong> is not
-                              verified yet. Open the verification link in your inbox (check spam
-                              too), or resend it below.
-                            </>
-                          )}
-                        </p>
-                        <p className="flex items-center gap-1.5 text-[11px] font-semibold text-pine">
-                          <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                          Checking for verification automatically…
-                        </p>
-                      </div>
-                    </div>
-
-                    {error ? (
-                      <div
-                        role="alert"
-                        className="rounded-2xl border border-coral/20 bg-coral-soft px-4 py-3 text-xs font-medium text-[#A83A24]"
-                      >
-                        {error}
-                      </div>
-                    ) : null}
-
-                    <Button
-                      type="button"
-                      fullWidth
-                      size="lg"
-                      loading={checkingVerification}
-                      disabled={resendingVerification}
-                      onClick={() => void handleContinueAfterVerification()}
-                      rightIcon={ArrowRight}
-                    >
-                      I&apos;ve verified — continue
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      fullWidth
-                      loading={resendingVerification}
-                      disabled={checkingVerification}
-                      onClick={() => void handleResendVerification()}
-                    >
-                      Resend verification email
-                    </Button>
-                    <div className="text-center">
-                      <button
-                        type="button"
-                        disabled={checkingVerification || resendingVerification}
-                        onClick={handleChangePendingEmail}
-                        className="text-xs font-semibold text-pine underline underline-offset-2 hover:text-pine-dark disabled:opacity-55"
-                      >
-                        Use a different email
-                      </button>
+            <div className="mt-6">
+              {pendingVerificationEmail ? (
+                <div className="space-y-4">
+                  <div className="flex items-start gap-2.5 rounded-2xl border border-pine/20 bg-mint-50 p-4">
+                    <CheckCircle2
+                      className="mt-0.5 h-5 w-5 shrink-0 text-pine"
+                      aria-hidden="true"
+                    />
+                    <div className="space-y-1">
+                      <p className="text-sm font-bold text-ink">
+                        {verificationOrigin === 'register'
+                          ? 'Account created — verify your email'
+                          : 'Verify your email to continue'}
+                      </p>
+                      <p className="text-xs leading-5 text-ink-muted">
+                        {verificationOrigin === 'register' ? (
+                          <>
+                            We sent a verification link to{' '}
+                            <strong className="text-ink">{pendingVerificationEmail}</strong>. Open
+                            it, then tap “I&apos;ve verified — continue”.
+                          </>
+                        ) : (
+                          <>
+                            Your email{' '}
+                            <strong className="text-ink">{pendingVerificationEmail}</strong> is not
+                            verified yet. Open the verification link in your inbox (check spam
+                            too), or resend it below.
+                          </>
+                        )}
+                      </p>
+                      <p className="flex items-center gap-1.5 text-[11px] font-semibold text-pine">
+                        <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                        Checking for verification automatically…
+                      </p>
                     </div>
                   </div>
-                ) : (
-                  <form onSubmit={handleEmailAuth} noValidate className="space-y-4">
-                    {!isFirebaseConfigured ? (
-                      <div className="flex items-start gap-2 rounded-2xl border border-amber-300/60 bg-amber-50 p-3 text-xs text-amber-900">
-                        <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-                        <span>Firebase keys missing in `.env`.</span>
-                      </div>
-                    ) : null}
 
-                    <div className="grid grid-cols-2 gap-1 rounded-2xl bg-cream p-1 ring-1 ring-inset ring-ink/[0.06]">
-                      {[
-                        { id: 'login' as const, label: 'Login' },
-                        { id: 'register' as const, label: 'Create account' },
-                      ].map((item) => {
-                        const active = emailMode === item.id;
-                        return (
-                          <button
-                            key={item.id}
-                            type="button"
-                            aria-pressed={active}
-                            onClick={() => switchEmailMode(item.id)}
-                            disabled={submitting}
-                            className={`rounded-xl px-2 py-2 text-xs font-bold transition-all duration-200 disabled:opacity-55 ${
-                              active
-                                ? 'bg-white text-pine shadow-sm ring-1 ring-ink/[0.06]'
-                                : 'text-ink-muted hover:text-ink'
-                            }`}
-                          >
-                            {item.label}
-                          </button>
-                        );
-                      })}
+                  {error ? (
+                    <div
+                      role="alert"
+                      className="rounded-2xl border border-coral/20 bg-coral-soft px-4 py-3 text-xs font-medium text-[#A83A24]"
+                    >
+                      {error}
                     </div>
+                  ) : null}
 
-                    <Field label="Email address" htmlFor="login-email">
+                  <Button
+                    type="button"
+                    fullWidth
+                    size="lg"
+                    loading={checkingVerification}
+                    disabled={resendingVerification}
+                    onClick={() => void handleContinueAfterVerification()}
+                    rightIcon={ArrowRight}
+                  >
+                    I&apos;ve verified — continue
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    fullWidth
+                    loading={resendingVerification}
+                    disabled={checkingVerification}
+                    onClick={() => void handleResendVerification()}
+                  >
+                    Resend verification email
+                  </Button>
+                  <div className="text-center">
+                    <button
+                      type="button"
+                      disabled={checkingVerification || resendingVerification}
+                      onClick={handleChangePendingEmail}
+                      className="text-xs font-semibold text-pine underline underline-offset-2 hover:text-pine-dark disabled:opacity-55"
+                    >
+                      Use a different email
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <form onSubmit={handleEmailAuth} noValidate className="space-y-4">
+                  {!isFirebaseConfigured ? (
+                    <div className="flex items-start gap-2 rounded-2xl border border-amber-300/60 bg-amber-50 p-3 text-xs text-amber-900">
+                      <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                      <span>Firebase keys missing in `.env`.</span>
+                    </div>
+                  ) : null}
+
+                  <div className="grid grid-cols-2 gap-1 rounded-2xl bg-cream p-1 ring-1 ring-inset ring-ink/[0.06]">
+                    {[
+                      { id: 'login' as const, label: 'Login' },
+                      { id: 'register' as const, label: 'Create account' },
+                    ].map((item) => {
+                      const active = emailMode === item.id;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => switchEmailMode(item.id)}
+                          disabled={submitting}
+                          className={`rounded-xl px-2 py-2 text-xs font-bold transition-all duration-200 disabled:opacity-55 ${
+                            active
+                              ? 'bg-white text-pine shadow-sm ring-1 ring-ink/[0.06]'
+                              : 'text-ink-muted hover:text-ink'
+                          }`}
+                        >
+                          {item.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <Field label="Email address" htmlFor="login-email">
+                    <TextInput
+                      id="login-email"
+                      type="email"
+                      inputMode="email"
+                      value={email}
+                      onChange={(event) => setEmail(event.target.value)}
+                      placeholder="you@example.com"
+                      autoComplete="email"
+                      disabled={submitting}
+                    />
+                  </Field>
+
+                  <Field
+                    label="Password"
+                    htmlFor="email-password"
+                    hint={
+                      emailMode === 'register'
+                        ? "We'll email you a verification link before your first login."
+                        : undefined
+                    }
+                  >
+                    <div className="relative">
                       <TextInput
-                        id="login-email"
-                        type="email"
-                        inputMode="email"
-                        value={email}
-                        onChange={(event) => setEmail(event.target.value)}
-                        placeholder="you@example.com"
-                        autoComplete="email"
+                        id="email-password"
+                        type={showPassword ? 'text' : 'password'}
+                        value={password}
+                        onChange={(event) => setPassword(event.target.value)}
+                        placeholder={
+                          emailMode === 'register' ? 'Min 6 characters' : 'Your password'
+                        }
+                        autoComplete={
+                          emailMode === 'register' ? 'new-password' : 'current-password'
+                        }
+                        className="pr-12"
                         disabled={submitting}
                       />
-                    </Field>
-
-                    <Field
-                      label="Password"
-                      htmlFor="email-password"
-                      hint={
-                        emailMode === 'register'
-                          ? "We'll email you a verification link before your first login."
-                          : undefined
-                      }
-                    >
-                      <div className="relative">
-                        <TextInput
-                          id="email-password"
-                          type={showPassword ? 'text' : 'password'}
-                          value={password}
-                          onChange={(event) => setPassword(event.target.value)}
-                          placeholder={
-                            emailMode === 'register' ? 'Min 6 characters' : 'Your password'
-                          }
-                          autoComplete={
-                            emailMode === 'register' ? 'new-password' : 'current-password'
-                          }
-                          className="pr-12"
-                          disabled={submitting}
-                        />
-                        <button
-                          type="button"
-                          onClick={() => setShowPassword((v) => !v)}
-                          className="absolute right-2 top-1/2 -translate-y-1/2 rounded-xl p-2 text-ink-muted transition hover:bg-ink/5 hover:text-ink"
-                          aria-label={showPassword ? 'Hide password' : 'Show password'}
-                        >
-                          {showPassword ? (
-                            <EyeOff className="h-4 w-4" />
-                          ) : (
-                            <Eye className="h-4 w-4" />
-                          )}
-                        </button>
-                      </div>
-                    </Field>
-
-                    {emailMode === 'login' ? (
-                      <div className="-mt-1 flex justify-end">
-                        <button
-                          type="button"
-                          onClick={() => void handlePasswordReset()}
-                          disabled={submitting || !isFirebaseConfigured}
-                          className="text-xs font-semibold text-pine underline underline-offset-2 hover:text-pine-dark disabled:opacity-55"
-                        >
-                          Forgot password?
-                        </button>
-                      </div>
-                    ) : null}
-
-                    {resetNotice ? (
-                      <div
-                        role="status"
-                        className="rounded-2xl border border-pine/20 bg-mint-50 px-4 py-3 text-xs font-medium text-pine"
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((v) => !v)}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 rounded-xl p-2 text-ink-muted transition hover:bg-ink/5 hover:text-ink"
+                        aria-label={showPassword ? 'Hide password' : 'Show password'}
                       >
-                        {resetNotice}
-                      </div>
-                    ) : null}
+                        {showPassword ? (
+                          <EyeOff className="h-4 w-4" />
+                        ) : (
+                          <Eye className="h-4 w-4" />
+                        )}
+                      </button>
+                    </div>
+                  </Field>
 
-                    {error ? (
-                      <div
-                        role="alert"
-                        className="rounded-2xl border border-coral/20 bg-coral-soft px-4 py-3 text-xs font-medium text-[#A83A24]"
+                  {emailMode === 'login' ? (
+                    <div className="-mt-1 flex justify-end">
+                      <button
+                        type="button"
+                        onClick={() => void handlePasswordReset()}
+                        disabled={submitting || !isFirebaseConfigured}
+                        className="text-xs font-semibold text-pine underline underline-offset-2 hover:text-pine-dark disabled:opacity-55"
                       >
-                        {error}
-                      </div>
-                    ) : null}
+                        Forgot password?
+                      </button>
+                    </div>
+                  ) : null}
 
-                    <Button
-                      type="submit"
-                      fullWidth
-                      size="lg"
-                      loading={submitting}
-                      disabled={submitting || !isFirebaseConfigured}
-                      rightIcon={ArrowRight}
+                  {resetNotice ? (
+                    <div
+                      role="status"
+                      className="rounded-2xl border border-pine/20 bg-mint-50 px-4 py-3 text-xs font-medium text-pine"
                     >
-                      {emailMode === 'register' ? 'Create account' : 'Login'}
-                    </Button>
-                  </form>
-                )}
-              </div>
-            ) : tab === 'phone' ? (
-              <form onSubmit={handlePhoneLogin} noValidate className="mt-5 space-y-4">
-                <Field label="Mobile number" htmlFor="login-phone">
-                  <TextInput
-                    id="login-phone"
-                    type="tel"
-                    inputMode="tel"
-                    value={phone}
-                    onChange={(event) => setPhone(formatPhoneInput(event.target.value))}
-                    placeholder="98765 43210"
-                    autoComplete="tel"
-                    disabled={submitting}
-                  />
-                </Field>
+                      {resetNotice}
+                    </div>
+                  ) : null}
 
-                <Field label="Password" htmlFor="login-password">
-                  <div className="relative">
-                    <TextInput
-                      id="login-password"
-                      type={showPassword ? 'text' : 'password'}
-                      value={password}
-                      onChange={(event) => setPassword(event.target.value)}
-                      placeholder="Your password"
-                      autoComplete="current-password"
-                      className="pr-12"
-                      disabled={submitting}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowPassword((v) => !v)}
-                      className="absolute right-2 top-1/2 -translate-y-1/2 rounded-xl p-2 text-ink-muted transition hover:bg-ink/5 hover:text-ink"
-                      aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  {error ? (
+                    <div
+                      role="alert"
+                      className="rounded-2xl border border-coral/20 bg-coral-soft px-4 py-3 text-xs font-medium text-[#A83A24]"
                     >
-                      {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                    </button>
-                  </div>
-                </Field>
+                      {error}
+                    </div>
+                  ) : null}
 
-                {error ? (
-                  <div
-                    role="alert"
-                    className="rounded-2xl border border-coral/20 bg-coral-soft px-4 py-3 text-xs font-medium text-[#A83A24]"
+                  <Button
+                    type="submit"
+                    fullWidth
+                    size="lg"
+                    loading={submitting}
+                    disabled={submitting || !isFirebaseConfigured}
+                    rightIcon={ArrowRight}
                   >
-                    {error}
-                  </div>
-                ) : null}
-
-                <Button
-                  type="submit"
-                  fullWidth
-                  size="lg"
-                  loading={submitting}
-                  disabled={submitting}
-                  rightIcon={ArrowRight}
-                >
-                  Login
-                </Button>
-              </form>
-            ) : (
-              <form onSubmit={handleSignUp} noValidate className="mt-5 space-y-3.5">
-                <Field label="Name" htmlFor="signup-name">
-                  <TextInput
-                    id="signup-name"
-                    type="text"
-                    value={name}
-                    onChange={(event) => setName(event.target.value)}
-                    placeholder="Your name"
-                    autoComplete="name"
-                    disabled={submitting}
-                  />
-                </Field>
-
-                <Field label="Mobile number" htmlFor="signup-phone">
-                  <TextInput
-                    id="signup-phone"
-                    type="tel"
-                    inputMode="tel"
-                    value={phone}
-                    onChange={(event) => setPhone(formatPhoneInput(event.target.value))}
-                    placeholder="98765 43210"
-                    autoComplete="tel"
-                    disabled={submitting}
-                  />
-                </Field>
-
-                <Field label="Email" htmlFor="signup-email" optional>
-                  <TextInput
-                    id="signup-email"
-                    type="email"
-                    inputMode="email"
-                    value={email}
-                    onChange={(event) => setEmail(event.target.value)}
-                    placeholder="you@example.com"
-                    autoComplete="email"
-                    disabled={submitting}
-                  />
-                </Field>
-
-                <Field label="Password" htmlFor="signup-password">
-                  <div className="relative">
-                    <TextInput
-                      id="signup-password"
-                      type={showPassword ? 'text' : 'password'}
-                      value={password}
-                      onChange={(event) => setPassword(event.target.value)}
-                      placeholder="Min 4 characters"
-                      autoComplete="new-password"
-                      className="pr-12"
-                      disabled={submitting}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowPassword((v) => !v)}
-                      className="absolute right-2 top-1/2 -translate-y-1/2 rounded-xl p-2 text-ink-muted transition hover:bg-ink/5 hover:text-ink"
-                      aria-label={showPassword ? 'Hide password' : 'Show password'}
-                    >
-                      {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                    </button>
-                  </div>
-                </Field>
-
-                {error ? (
-                  <div
-                    role="alert"
-                    className="rounded-2xl border border-coral/20 bg-coral-soft px-4 py-3 text-xs font-medium text-[#A83A24]"
-                  >
-                    {error}
-                  </div>
-                ) : null}
-
-                <Button
-                  type="submit"
-                  fullWidth
-                  size="lg"
-                  loading={submitting}
-                  disabled={submitting}
-                  rightIcon={ArrowRight}
-                >
-                  Create account
-                </Button>
-              </form>
-            )}
+                    {emailMode === 'register' ? 'Create account' : 'Login'}
+                  </Button>
+                </form>
+              )}
+            </div>
           </section>
 
           <p className="mt-4 flex items-center justify-center gap-1.5 text-[11px] font-medium text-ink-muted">
             <ShieldCheck className="h-3.5 w-3.5 text-pine" aria-hidden="true" />
-            Number and email are never shown to scanners.
+            Email is never shown to scanners.
           </p>
         </div>
       </main>

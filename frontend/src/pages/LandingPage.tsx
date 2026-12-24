@@ -11,7 +11,7 @@ const STEPS = [
     step: '01',
     icon: Lock,
     title: 'Login first',
-    copy: 'Email or Mobile.',
+    copy: 'Email & password.',
   },
   {
     step: '02',

@@ -524,7 +524,7 @@ export function SettingsPanel() {
         onClose={() => setLogoutOpen(false)}
         onConfirm={handleLogout}
         title="Log out of ParkPing?"
-        description="Your vehicles and QR stickers stay active. You will need your mobile number and password to sign back in."
+        description="Your vehicles and QR stickers stay active. You will need your email and password to sign back in."
         confirmLabel="Log out"
         cancelLabel="Stay logged in"
         tone="danger"
