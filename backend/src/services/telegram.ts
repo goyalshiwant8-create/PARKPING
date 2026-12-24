@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { Database } from '../db.js';
 import type { AppConfig } from '../config.js';
 
 let cachedBot: { token: string; username: string } | null = null;
@@ -101,7 +101,7 @@ export interface TelegramUpdatePayload {
  *    — saves the owner's reply in SQLite so the scanner sees it live.
  */
 export async function processTelegramUpdate(
-  db: DatabaseSync,
+  db: Database,
   config: AppConfig,
   body: TelegramUpdatePayload
 ): Promise<boolean> {
@@ -122,9 +122,10 @@ export async function processTelegramUpdate(
     }
 
     const linkCode = rawCode.toUpperCase();
-    const row = db
-      .prepare('SELECT user_id, expires_at FROM telegram_link_codes WHERE code = ?')
-      .get(linkCode) as { user_id: string; expires_at: string } | undefined;
+    const row = await db.get<{ user_id: string; expires_at: string }>(
+      'SELECT user_id, expires_at FROM telegram_link_codes WHERE code = ?',
+      linkCode
+    );
 
     if (!row || new Date(row.expires_at).getTime() <= Date.now()) {
       await sendTelegramMessage(
@@ -136,13 +137,17 @@ export async function processTelegramUpdate(
     }
 
     // A Telegram chat can only receive alerts for one ParkPing account at a time.
-    db.prepare(
-      'UPDATE users SET telegram_chat_id = NULL, notify_telegram = 0 WHERE telegram_chat_id = ? AND id != ?'
-    ).run(chatIdStr, row.user_id);
-    db.prepare(
-      'UPDATE users SET telegram_chat_id = ?, notify_telegram = 1 WHERE id = ?'
-    ).run(chatIdStr, row.user_id);
-    db.prepare('DELETE FROM telegram_link_codes WHERE code = ?').run(linkCode);
+    await db.run(
+      'UPDATE users SET telegram_chat_id = NULL, notify_telegram = 0 WHERE telegram_chat_id = ? AND id != ?',
+      chatIdStr,
+      row.user_id
+    );
+    await db.run(
+      'UPDATE users SET telegram_chat_id = ?, notify_telegram = 1 WHERE id = ?',
+      chatIdStr,
+      row.user_id
+    );
+    await db.run('DELETE FROM telegram_link_codes WHERE code = ?', linkCode);
 
     await sendTelegramMessage(
       config,
@@ -158,9 +163,10 @@ export async function processTelegramUpdate(
   }
 
   // 2) Handle owner's direct reply in Telegram
-  const owner = db
-    .prepare('SELECT id FROM users WHERE telegram_chat_id = ? LIMIT 1')
-    .get(chatIdStr) as { id: string } | undefined;
+  const owner = await db.get<{ id: string }>(
+    'SELECT id FROM users WHERE telegram_chat_id = ? LIMIT 1',
+    chatIdStr
+  );
 
   if (!owner) {
     return false;
@@ -172,27 +178,26 @@ export async function processTelegramUpdate(
 
   let targetAlertId: string | null = null;
   if (alertIdMatch?.[1]) {
-    const found = db
-      .prepare(
-        `SELECT a.id FROM alerts a
-         JOIN vehicles v ON v.id = a.vehicle_id
-         WHERE a.id = ? AND v.user_id = ? LIMIT 1`
-      )
-      .get(alertIdMatch[1], owner.id) as { id: string } | undefined;
+    const found = await db.get<{ id: string }>(
+      `SELECT a.id FROM alerts a
+       JOIN vehicles v ON v.id = a.vehicle_id
+       WHERE a.id = ? AND v.user_id = ? LIMIT 1`,
+      alertIdMatch[1],
+      owner.id
+    );
     if (found) targetAlertId = found.id;
   }
 
   // Fallback: if the owner sent a normal message without quoting, attach it to their
   // most recent unreplied alert so replying in Telegram always feels effortless.
   if (!targetAlertId) {
-    const latest = db
-      .prepare(
-        `SELECT a.id FROM alerts a
-         JOIN vehicles v ON v.id = a.vehicle_id
-         WHERE v.user_id = ? AND a.status != 'replied'
-         ORDER BY a.created_at DESC LIMIT 1`
-      )
-      .get(owner.id) as { id: string } | undefined;
+    const latest = await db.get<{ id: string }>(
+      `SELECT a.id FROM alerts a
+       JOIN vehicles v ON v.id = a.vehicle_id
+       WHERE v.user_id = ? AND a.status != 'replied'
+       ORDER BY a.created_at DESC LIMIT 1`,
+      owner.id
+    );
     if (latest) targetAlertId = latest.id;
   }
 
@@ -201,11 +206,14 @@ export async function processTelegramUpdate(
   }
 
   const now = new Date().toISOString();
-  db.prepare(
+  await db.run(
     `UPDATE alerts
      SET status = 'replied', quick_reply_code = 'custom', owner_reply_text = ?, replied_at = ?
-     WHERE id = ?`
-  ).run(replyText, now, targetAlertId);
+     WHERE id = ?`,
+    replyText,
+    now,
+    targetAlertId
+  );
 
   const safeEcho = replyText
     .replaceAll('&', '&amp;')
@@ -224,7 +232,7 @@ export async function processTelegramUpdate(
  * localhost (where Telegram cannot reach an HTTPS webhook).
  */
 export function startTelegramPolling(
-  db: DatabaseSync,
+  db: Database,
   config: AppConfig
 ): () => void {
   if (!config.telegramBotToken) return () => {};

@@ -1,10 +1,9 @@
 import crypto from 'node:crypto';
 import type { Response } from 'express';
 import { Router } from 'express';
-import type { DatabaseSync } from 'node:sqlite';
 import QRCode from 'qrcode';
 import type { AppConfig } from '../config.js';
-import { toOwnerVehicle, type VehicleRow } from '../db.js';
+import { toOwnerVehicle, type Database, type VehicleRow } from '../db.js';
 import {
   createAuthMiddleware,
   type AuthenticatedRequest,
@@ -18,7 +17,7 @@ import {
 import {
   deleteVehiclePhotoFile,
   InvalidImageError,
-  sanitizeAndSaveVehiclePhoto,
+  sanitizeVehiclePhoto,
 } from '../utils/image.js';
 import {
   createVehicleSchema,
@@ -27,30 +26,30 @@ import {
 } from '../utils/validate.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 
-export function insertVehicleRecord(
-  db: DatabaseSync,
+export async function insertVehicleRecord(
+  db: Database,
   input: {
     userId: string;
     plateNumber: string;
     vehicleType: VehicleRow['vehicle_type'];
     vehicleLabel: string;
     photoFilename: string | null;
+    photoDataUrl: string | null;
     showOwnerFirstName: boolean;
     showFullPlate: boolean;
   }
-): VehicleRow {
+): Promise<VehicleRow> {
   const id = crypto.randomUUID();
   const qrToken = generateOpaqueToken(12);
   const publicTag = generatePublicTag();
   const now = new Date().toISOString();
 
-  db.prepare(
+  await db.run(
     `INSERT INTO vehicles (
       id, user_id, public_tag, qr_token, plate_number, vehicle_type,
-      vehicle_label, photo_filename, show_owner_first_name, show_full_plate,
+      vehicle_label, photo_filename, photo_data_url, show_owner_first_name, show_full_plate,
       is_active, paused_message, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, ?, ?)`
-  ).run(
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, ?, ?)`,
     id,
     input.userId,
     publicTag,
@@ -59,25 +58,28 @@ export function insertVehicleRecord(
     input.vehicleType,
     input.vehicleLabel.trim(),
     input.photoFilename,
+    input.photoDataUrl,
     input.showOwnerFirstName ? 1 : 0,
     input.showFullPlate ? 1 : 0,
     now,
     now
   );
 
-  return db
-    .prepare('SELECT * FROM vehicles WHERE id = ?')
-    .get(id) as unknown as VehicleRow;
+  const row = await db.get<VehicleRow>('SELECT * FROM vehicles WHERE id = ?', id);
+  if (!row) throw new Error('Could not load created vehicle');
+  return row;
 }
 
-function getOwnedVehicle(
-  db: DatabaseSync,
+async function getOwnedVehicle(
+  db: Database,
   vehicleId: string,
   userId: string
-): VehicleRow | null {
-  const row = db
-    .prepare('SELECT * FROM vehicles WHERE id = ? AND user_id = ?')
-    .get(vehicleId, userId) as VehicleRow | undefined;
+): Promise<VehicleRow | null> {
+  const row = await db.get<VehicleRow>(
+    'SELECT * FROM vehicles WHERE id = ? AND user_id = ?',
+    vehicleId,
+    userId
+  );
   return row ?? null;
 }
 
@@ -95,18 +97,22 @@ function resolveOrigin(rawOrigin: unknown, fallbackOrigin: string): string {
   return fallbackOrigin.replace(/\/$/, '');
 }
 
-export function createVehiclesRouter(db: DatabaseSync, config: AppConfig): Router {
+export function createVehiclesRouter(db: Database, config: AppConfig): Router {
   const router = Router();
   const requireAuth = createAuthMiddleware(db, config);
 
   router.use(requireAuth);
 
-  router.get('/', (req: AuthenticatedRequest, res: Response) => {
-    const rows = db
-      .prepare('SELECT * FROM vehicles WHERE user_id = ? ORDER BY created_at DESC')
-      .all(req.authUser!.id) as unknown as VehicleRow[];
-    res.status(200).json({ vehicles: rows.map(toOwnerVehicle) });
-  });
+  router.get(
+    '/',
+    asyncHandler<AuthenticatedRequest>(async (req, res: Response) => {
+      const rows = await db.all<VehicleRow>(
+        'SELECT * FROM vehicles WHERE user_id = ? ORDER BY created_at DESC',
+        req.authUser!.id
+      );
+      res.status(200).json({ vehicles: rows.map(toOwnerVehicle) });
+    })
+  );
 
   router.post(
     '/',
@@ -133,13 +139,12 @@ export function createVehiclesRouter(db: DatabaseSync, config: AppConfig): Route
       }
 
       let savedPhotoFilename: string | null = null;
+      let savedPhotoDataUrl: string | null = null;
       if (req.file?.buffer) {
         try {
-          const saved = await sanitizeAndSaveVehiclePhoto(
-            req.file.buffer,
-            config.uploadDir
-          );
-          savedPhotoFilename = saved.filename;
+          const photo = await sanitizeVehiclePhoto(req.file.buffer);
+          savedPhotoFilename = photo.filename;
+          savedPhotoDataUrl = photo.dataUrl;
         } catch (err) {
           if (err instanceof InvalidImageError) {
             res.status(400).json({
@@ -152,12 +157,13 @@ export function createVehiclesRouter(db: DatabaseSync, config: AppConfig): Route
       }
 
       try {
-        const vehicleRow = insertVehicleRecord(db, {
+        const vehicleRow = await insertVehicleRecord(db, {
           userId: req.authUser!.id,
           plateNumber: parsed.data.plateNumber,
           vehicleType: parsed.data.vehicleType,
           vehicleLabel: parsed.data.vehicleLabel,
           photoFilename: savedPhotoFilename,
+          photoDataUrl: savedPhotoDataUrl,
           showOwnerFirstName: parsed.data.showOwnerFirstName,
           showFullPlate: parsed.data.showFullPlate,
         });
@@ -169,76 +175,82 @@ export function createVehiclesRouter(db: DatabaseSync, config: AppConfig): Route
     })
   );
 
-  router.get('/:id', (req: AuthenticatedRequest, res: Response) => {
-    const vehicle = getOwnedVehicle(db, String(req.params.id), req.authUser!.id);
-    if (!vehicle) {
-      res.status(404).json({
-        error: { code: 'NOT_FOUND', message: 'Vehicle not found' },
-      });
-      return;
-    }
-    res.status(200).json({ vehicle: toOwnerVehicle(vehicle) });
-  });
+  router.get(
+    '/:id',
+    asyncHandler<AuthenticatedRequest>(async (req, res) => {
+      const vehicle = await getOwnedVehicle(db, String(req.params.id), req.authUser!.id);
+      if (!vehicle) {
+        res.status(404).json({
+          error: { code: 'NOT_FOUND', message: 'Vehicle not found' },
+        });
+        return;
+      }
+      res.status(200).json({ vehicle: toOwnerVehicle(vehicle) });
+    })
+  );
 
-  router.patch('/:id', (req: AuthenticatedRequest, res: Response) => {
-    const existing = getOwnedVehicle(db, String(req.params.id), req.authUser!.id);
-    if (!existing) {
-      res.status(404).json({
-        error: { code: 'NOT_FOUND', message: 'Vehicle not found' },
-      });
-      return;
-    }
+  router.patch(
+    '/:id',
+    asyncHandler<AuthenticatedRequest>(async (req, res) => {
+      const existing = await getOwnedVehicle(db, String(req.params.id), req.authUser!.id);
+      if (!existing) {
+        res.status(404).json({
+          error: { code: 'NOT_FOUND', message: 'Vehicle not found' },
+        });
+        return;
+      }
 
-    const parsed = updateVehicleSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({
-        error: {
-          code: 'VALIDATION_ERROR',
-          message: parsed.error.issues[0]?.message ?? 'Invalid vehicle update',
-          details: parsed.error.flatten(),
-        },
-      });
-      return;
-    }
+      const parsed = updateVehicleSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: {
+            code: 'VALIDATION_ERROR',
+            message: parsed.error.issues[0]?.message ?? 'Invalid vehicle update',
+            details: parsed.error.flatten(),
+          },
+        });
+        return;
+      }
 
-    const d = parsed.data;
-    const now = new Date().toISOString();
-    db.prepare(
-      `UPDATE vehicles SET
-        plate_number = ?, vehicle_type = ?, vehicle_label = ?,
-        show_owner_first_name = ?, show_full_plate = ?,
-        is_active = ?, paused_message = ?, updated_at = ?
-      WHERE id = ? AND user_id = ?`
-    ).run(
-      d.plateNumber ? normalizePlate(d.plateNumber) : existing.plate_number,
-      d.vehicleType ?? existing.vehicle_type,
-      d.vehicleLabel?.trim() ?? existing.vehicle_label,
-      d.showOwnerFirstName !== undefined
-        ? d.showOwnerFirstName
-          ? 1
-          : 0
-        : existing.show_owner_first_name,
-      d.showFullPlate !== undefined
-        ? d.showFullPlate
-          ? 1
-          : 0
-        : existing.show_full_plate,
-      d.isActive !== undefined ? (d.isActive ? 1 : 0) : existing.is_active,
-      d.pausedMessage !== undefined ? d.pausedMessage : existing.paused_message,
-      now,
-      existing.id,
-      req.authUser!.id
-    );
+      const d = parsed.data;
+      const now = new Date().toISOString();
+      await db.run(
+        `UPDATE vehicles SET
+          plate_number = ?, vehicle_type = ?, vehicle_label = ?,
+          show_owner_first_name = ?, show_full_plate = ?,
+          is_active = ?, paused_message = ?, updated_at = ?
+        WHERE id = ? AND user_id = ?`,
+        d.plateNumber ? normalizePlate(d.plateNumber) : existing.plate_number,
+        d.vehicleType ?? existing.vehicle_type,
+        d.vehicleLabel?.trim() ?? existing.vehicle_label,
+        d.showOwnerFirstName !== undefined
+          ? d.showOwnerFirstName
+            ? 1
+            : 0
+          : existing.show_owner_first_name,
+        d.showFullPlate !== undefined
+          ? d.showFullPlate
+            ? 1
+            : 0
+          : existing.show_full_plate,
+        d.isActive !== undefined ? (d.isActive ? 1 : 0) : existing.is_active,
+        d.pausedMessage !== undefined ? d.pausedMessage : existing.paused_message,
+        now,
+        existing.id,
+        req.authUser!.id
+      );
 
-    const updated = getOwnedVehicle(db, existing.id, req.authUser!.id)!;
-    res.status(200).json({ vehicle: toOwnerVehicle(updated) });
-  });
+      const updated = await getOwnedVehicle(db, existing.id, req.authUser!.id);
+      if (!updated) throw new Error('Could not load updated vehicle');
+      res.status(200).json({ vehicle: toOwnerVehicle(updated) });
+    })
+  );
 
   router.post(
     '/:id/photo',
     handleSinglePhotoUpload,
     asyncHandler<AuthenticatedRequest>(async (req, res) => {
-      const existing = getOwnedVehicle(db, String(req.params.id), req.authUser!.id);
+      const existing = await getOwnedVehicle(db, String(req.params.id), req.authUser!.id);
       if (!existing) {
         res.status(404).json({
           error: { code: 'NOT_FOUND', message: 'Vehicle not found' },
@@ -257,12 +269,11 @@ export function createVehiclesRouter(db: DatabaseSync, config: AppConfig): Route
       }
 
       let savedFilename: string;
+      let savedDataUrl: string;
       try {
-        const saved = await sanitizeAndSaveVehiclePhoto(
-          req.file.buffer,
-          config.uploadDir
-        );
-        savedFilename = saved.filename;
+        const photo = await sanitizeVehiclePhoto(req.file.buffer);
+        savedFilename = photo.filename;
+        savedDataUrl = photo.dataUrl;
       } catch (err) {
         if (err instanceof InvalidImageError) {
           res.status(400).json({
@@ -274,12 +285,18 @@ export function createVehiclesRouter(db: DatabaseSync, config: AppConfig): Route
       }
 
       const now = new Date().toISOString();
-      db.prepare(
-        'UPDATE vehicles SET photo_filename = ?, updated_at = ? WHERE id = ? AND user_id = ?'
-      ).run(savedFilename, now, existing.id, req.authUser!.id);
+      await db.run(
+        'UPDATE vehicles SET photo_filename = ?, photo_data_url = ?, updated_at = ? WHERE id = ? AND user_id = ?',
+        savedFilename,
+        savedDataUrl,
+        now,
+        existing.id,
+        req.authUser!.id
+      );
 
       await deleteVehiclePhotoFile(config.uploadDir, existing.photo_filename);
-      const updated = getOwnedVehicle(db, existing.id, req.authUser!.id)!;
+      const updated = await getOwnedVehicle(db, existing.id, req.authUser!.id);
+      if (!updated) throw new Error('Could not load updated vehicle');
       res.status(200).json({ vehicle: toOwnerVehicle(updated) });
     })
   );
@@ -287,7 +304,7 @@ export function createVehiclesRouter(db: DatabaseSync, config: AppConfig): Route
   router.delete(
     '/:id/photo',
     asyncHandler<AuthenticatedRequest>(async (req, res) => {
-      const existing = getOwnedVehicle(db, String(req.params.id), req.authUser!.id);
+      const existing = await getOwnedVehicle(db, String(req.params.id), req.authUser!.id);
       if (!existing) {
         res.status(404).json({
           error: { code: 'NOT_FOUND', message: 'Vehicle not found' },
@@ -296,39 +313,24 @@ export function createVehiclesRouter(db: DatabaseSync, config: AppConfig): Route
       }
 
       const now = new Date().toISOString();
-      db.prepare(
-        'UPDATE vehicles SET photo_filename = NULL, updated_at = ? WHERE id = ? AND user_id = ?'
-      ).run(now, existing.id, req.authUser!.id);
+      await db.run(
+        'UPDATE vehicles SET photo_filename = NULL, photo_data_url = NULL, updated_at = ? WHERE id = ? AND user_id = ?',
+        now,
+        existing.id,
+        req.authUser!.id
+      );
       await deleteVehiclePhotoFile(config.uploadDir, existing.photo_filename);
 
-      const updated = getOwnedVehicle(db, existing.id, req.authUser!.id)!;
+      const updated = await getOwnedVehicle(db, existing.id, req.authUser!.id);
+      if (!updated) throw new Error('Could not load updated vehicle');
       res.status(200).json({ vehicle: toOwnerVehicle(updated) });
     })
   );
 
-  router.post('/:id/regenerate-qr', (req: AuthenticatedRequest, res: Response) => {
-    const existing = getOwnedVehicle(db, String(req.params.id), req.authUser!.id);
-    if (!existing) {
-      res.status(404).json({
-        error: { code: 'NOT_FOUND', message: 'Vehicle not found' },
-      });
-      return;
-    }
-
-    const newQrToken = generateOpaqueToken(12);
-    const now = new Date().toISOString();
-    db.prepare(
-      'UPDATE vehicles SET qr_token = ?, updated_at = ? WHERE id = ? AND user_id = ?'
-    ).run(newQrToken, now, existing.id, req.authUser!.id);
-
-    const updated = getOwnedVehicle(db, existing.id, req.authUser!.id)!;
-    res.status(200).json({ vehicle: toOwnerVehicle(updated) });
-  });
-
-  router.delete(
-    '/:id',
+  router.post(
+    '/:id/regenerate-qr',
     asyncHandler<AuthenticatedRequest>(async (req, res) => {
-      const existing = getOwnedVehicle(db, String(req.params.id), req.authUser!.id);
+      const existing = await getOwnedVehicle(db, String(req.params.id), req.authUser!.id);
       if (!existing) {
         res.status(404).json({
           error: { code: 'NOT_FOUND', message: 'Vehicle not found' },
@@ -336,7 +338,35 @@ export function createVehiclesRouter(db: DatabaseSync, config: AppConfig): Route
         return;
       }
 
-      db.prepare('DELETE FROM vehicles WHERE id = ? AND user_id = ?').run(
+      const newQrToken = generateOpaqueToken(12);
+      const now = new Date().toISOString();
+      await db.run(
+        'UPDATE vehicles SET qr_token = ?, updated_at = ? WHERE id = ? AND user_id = ?',
+        newQrToken,
+        now,
+        existing.id,
+        req.authUser!.id
+      );
+
+      const updated = await getOwnedVehicle(db, existing.id, req.authUser!.id);
+      if (!updated) throw new Error('Could not load updated vehicle');
+      res.status(200).json({ vehicle: toOwnerVehicle(updated) });
+    })
+  );
+
+  router.delete(
+    '/:id',
+    asyncHandler<AuthenticatedRequest>(async (req, res) => {
+      const existing = await getOwnedVehicle(db, String(req.params.id), req.authUser!.id);
+      if (!existing) {
+        res.status(404).json({
+          error: { code: 'NOT_FOUND', message: 'Vehicle not found' },
+        });
+        return;
+      }
+
+      await db.run(
+        'DELETE FROM vehicles WHERE id = ? AND user_id = ?',
         existing.id,
         req.authUser!.id
       );
@@ -348,7 +378,7 @@ export function createVehiclesRouter(db: DatabaseSync, config: AppConfig): Route
   router.get(
     '/:id/qr',
     asyncHandler<AuthenticatedRequest>(async (req, res) => {
-      const existing = getOwnedVehicle(db, String(req.params.id), req.authUser!.id);
+      const existing = await getOwnedVehicle(db, String(req.params.id), req.authUser!.id);
       if (!existing) {
         res.status(404).json({
           error: { code: 'NOT_FOUND', message: 'Vehicle not found' },

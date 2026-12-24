@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { Pool, type PoolClient } from 'pg';
 import type {
   AlertReasonCode,
   AlertStatus,
@@ -44,6 +45,7 @@ export interface VehicleRow {
   vehicle_type: VehicleType;
   vehicle_label: string;
   photo_filename: string | null;
+  photo_data_url: string | null;
   show_owner_first_name: number;
   show_full_plate: number;
   is_active: number;
@@ -68,94 +70,451 @@ export interface AlertRow {
   replied_at: string | null;
 }
 
-export function openDatabase(dbPath: string): DatabaseSync {
-  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-  const db = new DatabaseSync(dbPath);
-  db.exec('PRAGMA foreign_keys = ON;');
-  db.exec('PRAGMA journal_mode = WAL;');
+export type DatabaseDialect = 'sqlite' | 'postgres';
 
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS users (
-      id TEXT PRIMARY KEY,
-      name TEXT NOT NULL,
-      phone TEXT NOT NULL UNIQUE,
-      email TEXT,
-      firebase_uid TEXT,
-      password_hash TEXT NOT NULL,
-      telegram_chat_id TEXT,
-      notify_telegram INTEGER NOT NULL DEFAULT 1,
-      notify_email INTEGER NOT NULL DEFAULT 1,
-      notify_in_app INTEGER NOT NULL DEFAULT 1,
-      created_at TEXT NOT NULL
-    );
+export interface RunResult {
+  changes: number;
+}
 
-    CREATE TABLE IF NOT EXISTS vehicles (
-      id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      public_tag TEXT NOT NULL,
-      qr_token TEXT NOT NULL UNIQUE,
-      plate_number TEXT NOT NULL,
-      vehicle_type TEXT NOT NULL,
-      vehicle_label TEXT NOT NULL,
-      photo_filename TEXT,
-      show_owner_first_name INTEGER NOT NULL DEFAULT 0,
-      show_full_plate INTEGER NOT NULL DEFAULT 0,
-      is_active INTEGER NOT NULL DEFAULT 1,
-      paused_message TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
+/**
+ * Small async database abstraction used by the API layer.
+ * SQL queries are written with `?` placeholders and translated to `$1..$n`
+ * automatically when PostgreSQL is active.
+ */
+export interface Database {
+  readonly dialect: DatabaseDialect;
+  ready(): Promise<void>;
+  get<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T | undefined>;
+  all<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T[]>;
+  run(sql: string, ...params: unknown[]): Promise<RunResult>;
+  exec(sql: string): Promise<void>;
+  transaction<T>(fn: (tx: Database) => Promise<T>): Promise<T>;
+  close(): Promise<void>;
+}
 
-    CREATE INDEX IF NOT EXISTS idx_vehicles_user_id ON vehicles(user_id);
-    CREATE INDEX IF NOT EXISTS idx_vehicles_qr_token ON vehicles(qr_token);
+export interface OpenDatabaseOptions {
+  databaseUrl?: string | null;
+  dbPath?: string;
+}
 
-    CREATE TABLE IF NOT EXISTS alerts (
-      id TEXT PRIMARY KEY,
-      vehicle_id TEXT NOT NULL REFERENCES vehicles(id) ON DELETE CASCADE,
-      reason_code TEXT NOT NULL,
-      message TEXT,
-      scanner_hint TEXT,
-      status TEXT NOT NULL DEFAULT 'sent',
-      quick_reply_code TEXT,
-      owner_reply_text TEXT,
-      scanner_view_token TEXT NOT NULL,
-      owner_reply_token TEXT NOT NULL UNIQUE,
-      delivery_channels_json TEXT NOT NULL DEFAULT '["in_app"]',
-      created_at TEXT NOT NULL,
-      replied_at TEXT
-    );
+const SCHEMA_SQL = `
+  CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    phone TEXT NOT NULL UNIQUE,
+    email TEXT,
+    firebase_uid TEXT,
+    password_hash TEXT NOT NULL,
+    telegram_chat_id TEXT,
+    notify_telegram INTEGER NOT NULL DEFAULT 1,
+    notify_email INTEGER NOT NULL DEFAULT 1,
+    notify_in_app INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+  );
 
-    CREATE INDEX IF NOT EXISTS idx_alerts_vehicle_id ON alerts(vehicle_id);
-    CREATE INDEX IF NOT EXISTS idx_alerts_owner_reply_token ON alerts(owner_reply_token);
+  CREATE TABLE IF NOT EXISTS vehicles (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    public_tag TEXT NOT NULL,
+    qr_token TEXT NOT NULL UNIQUE,
+    plate_number TEXT NOT NULL,
+    vehicle_type TEXT NOT NULL,
+    vehicle_label TEXT NOT NULL,
+    photo_filename TEXT,
+    photo_data_url TEXT,
+    show_owner_first_name INTEGER NOT NULL DEFAULT 0,
+    show_full_plate INTEGER NOT NULL DEFAULT 0,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    paused_message TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
 
-    CREATE TABLE IF NOT EXISTS telegram_link_codes (
-      code TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      expires_at TEXT NOT NULL
-    );
+  CREATE INDEX IF NOT EXISTS idx_vehicles_user_id ON vehicles(user_id);
+  CREATE INDEX IF NOT EXISTS idx_vehicles_qr_token ON vehicles(qr_token);
 
-    CREATE TABLE IF NOT EXISTS auth_handoffs (
-      code TEXT PRIMARY KEY,
-      email TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'pending',
-      user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
-      expires_at TEXT NOT NULL
-    );
-  `);
+  CREATE TABLE IF NOT EXISTS alerts (
+    id TEXT PRIMARY KEY,
+    vehicle_id TEXT NOT NULL REFERENCES vehicles(id) ON DELETE CASCADE,
+    reason_code TEXT NOT NULL,
+    message TEXT,
+    scanner_hint TEXT,
+    status TEXT NOT NULL DEFAULT 'sent',
+    quick_reply_code TEXT,
+    owner_reply_text TEXT,
+    scanner_view_token TEXT NOT NULL,
+    owner_reply_token TEXT NOT NULL UNIQUE,
+    delivery_channels_json TEXT NOT NULL DEFAULT '["in_app"]',
+    created_at TEXT NOT NULL,
+    replied_at TEXT
+  );
 
-  // Safe migration for existing databases created before firebase_uid was added.
-  const userCols = db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>;
-  if (!userCols.some((c) => c.name === 'firebase_uid')) {
-    db.exec('ALTER TABLE users ADD COLUMN firebase_uid TEXT;');
+  CREATE INDEX IF NOT EXISTS idx_alerts_vehicle_id ON alerts(vehicle_id);
+  CREATE INDEX IF NOT EXISTS idx_alerts_owner_reply_token ON alerts(owner_reply_token);
+
+  CREATE TABLE IF NOT EXISTS telegram_link_codes (
+    code TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    expires_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS auth_handoffs (
+    code TEXT PRIMARY KEY,
+    email TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+    expires_at TEXT NOT NULL
+  );
+`;
+
+/** Translates SQLite-style `?` placeholders to PostgreSQL `$1..$n`. */
+export function convertPlaceholders(sql: string): string {
+  let result = '';
+  let paramIndex = 1;
+  let inSingleQuote = false;
+
+  for (let i = 0; i < sql.length; i += 1) {
+    const ch = sql[i];
+    if (inSingleQuote) {
+      result += ch;
+      if (ch === "'") {
+        if (sql[i + 1] === "'") {
+          result += "'";
+          i += 1;
+        } else {
+          inSingleQuote = false;
+        }
+      }
+      continue;
+    }
+    if (ch === "'") {
+      inSingleQuote = true;
+      result += ch;
+      continue;
+    }
+    if (ch === '?') {
+      result += `$${paramIndex}`;
+      paramIndex += 1;
+      continue;
+    }
+    result += ch;
   }
-  db.exec(
+
+  return result;
+}
+
+class SqliteDatabase implements Database {
+  readonly dialect = 'sqlite' as const;
+  private readonly db: DatabaseSync;
+
+  constructor(db: DatabaseSync) {
+    this.db = db;
+  }
+
+  async ready(): Promise<void> {
+    /* SQLite is initialized synchronously in openDatabase(). */
+  }
+
+  async get<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T | undefined> {
+    const statement = this.db.prepare(sql);
+    const row = statement.get(...(params as never[]));
+    return row as T | undefined;
+  }
+
+  async all<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T[]> {
+    const statement = this.db.prepare(sql);
+    return statement.all(...(params as never[])) as T[];
+  }
+
+  async run(sql: string, ...params: unknown[]): Promise<RunResult> {
+    const statement = this.db.prepare(sql);
+    const result = statement.run(...(params as never[]));
+    return { changes: Number(result.changes) };
+  }
+
+  async exec(sql: string): Promise<void> {
+    this.db.exec(sql);
+  }
+
+  async transaction<T>(fn: (tx: Database) => Promise<T>): Promise<T> {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = await fn(this);
+      this.db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        /* ignore if transaction was not active */
+      }
+      throw err;
+    }
+  }
+
+  async close(): Promise<void> {
+    this.db.close();
+  }
+}
+
+class PostgresDatabase implements Database {
+  readonly dialect = 'postgres' as const;
+  private readonly pool: Pool;
+  private readonly client: PoolClient | null;
+  private readyPromise: Promise<void> | null = null;
+
+  constructor(pool: Pool, client: PoolClient | null = null) {
+    this.pool = pool;
+    this.client = client;
+    if (!client) {
+      // Start schema setup early, but allow later requests to retry if the
+      // database is still waking up (e.g. Neon free tier auto-suspend).
+      void this.ensureReady().catch(() => {});
+    }
+  }
+
+  async ready(): Promise<void> {
+    if (this.client) return;
+    await this.ensureReady();
+  }
+
+  private ensureReady(): Promise<void> {
+    if (this.client) return Promise.resolve();
+    if (!this.readyPromise) {
+      this.readyPromise = this.initSchema().catch((err) => {
+        this.readyPromise = null;
+        console.error('[ParkPing] PostgreSQL initialization failed (will retry on next request):', err);
+        throw err;
+      });
+    }
+    return this.readyPromise;
+  }
+
+  private get executor(): Pool | PoolClient {
+    return this.client ?? this.pool;
+  }
+
+  private async initSchema(): Promise<void> {
+    await this.pool.query(SCHEMA_SQL);
+
+    const userCols = await this.pool.query<{ column_name: string }>(
+      `SELECT column_name FROM information_schema.columns
+       WHERE table_schema = current_schema() AND table_name = 'users'`
+    );
+    if (!userCols.rows.some((c) => c.column_name === 'firebase_uid')) {
+      await this.pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS firebase_uid TEXT');
+    }
+
+    const vehicleCols = await this.pool.query<{ column_name: string }>(
+      `SELECT column_name FROM information_schema.columns
+       WHERE table_schema = current_schema() AND table_name = 'vehicles'`
+    );
+    if (!vehicleCols.rows.some((c) => c.column_name === 'photo_data_url')) {
+      await this.pool.query('ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS photo_data_url TEXT');
+    }
+
+    await this.pool.query(
+      'CREATE INDEX IF NOT EXISTS idx_users_email_lower ON users (LOWER(email))'
+    );
+    await this.pool.query(
+      'CREATE INDEX IF NOT EXISTS idx_users_firebase_uid ON users (firebase_uid)'
+    );
+  }
+
+  private async query(sql: string, params: unknown[], includeReady = true) {
+    if (includeReady) await this.ensureReady();
+    return this.executor.query(convertPlaceholders(sql), params.length > 0 ? params : undefined);
+  }
+
+  async get<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T | undefined> {
+    const result = await this.query(sql, params);
+    return result.rows[0] as T | undefined;
+  }
+
+  async all<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T[]> {
+    const result = await this.query(sql, params);
+    return result.rows as T[];
+  }
+
+  async run(sql: string, ...params: unknown[]): Promise<RunResult> {
+    const result = await this.query(sql, params);
+    return { changes: result.rowCount ?? 0 };
+  }
+
+  async exec(sql: string): Promise<void> {
+    await this.ensureReady();
+    await this.executor.query(sql);
+  }
+
+  async transaction<T>(fn: (tx: Database) => Promise<T>): Promise<T> {
+    if (this.client) return fn(this);
+    await this.ensureReady();
+    const client = await this.pool.connect();
+    const tx = new PostgresDatabase(this.pool, client);
+    try {
+      await client.query('BEGIN');
+      const result = await fn(tx);
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        /* ignore rollback errors */
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async close(): Promise<void> {
+    if (this.client) return;
+    await this.pool.end();
+  }
+}
+
+function buildPostgresPoolConfig(databaseUrl: string) {
+  let ssl: false | { rejectUnauthorized: boolean } | undefined;
+  try {
+    const url = new URL(databaseUrl);
+    const sslMode = url.searchParams.get('sslmode')?.toLowerCase();
+    const isLocal =
+      url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.hostname === '::1';
+    if (sslMode === 'disable') {
+      ssl = false;
+    } else if (sslMode) {
+      ssl = {
+        rejectUnauthorized: sslMode === 'verify-ca' || sslMode === 'verify-full',
+      };
+    } else if (!isLocal) {
+      // Free managed Postgres (Neon, Supabase, Render) requires TLS.
+      ssl = { rejectUnauthorized: false };
+    }
+  } catch {
+    ssl = undefined;
+  }
+
+  return {
+    connectionString: databaseUrl,
+    ssl,
+    max: 5,
+    idleTimeoutMillis: 15_000,
+    connectionTimeoutMillis: 15_000,
+  };
+}
+
+function createPostgresDatabase(databaseUrl: string): Database {
+  const pool = new Pool(buildPostgresPoolConfig(databaseUrl));
+  pool.on('error', (err) => {
+    console.error('[ParkPing] Idle PostgreSQL client error:', err.message);
+  });
+  return new PostgresDatabase(pool);
+}
+
+function createSqliteDatabase(dbPath: string): Database {
+  if (dbPath !== ':memory:') {
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  }
+  const sqlite = new DatabaseSync(dbPath);
+  sqlite.exec('PRAGMA foreign_keys = ON;');
+  sqlite.exec('PRAGMA journal_mode = WAL;');
+  sqlite.exec(SCHEMA_SQL);
+
+  // Safe migrations for databases created by older ParkPing versions.
+  const userCols = sqlite.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>;
+  if (!userCols.some((c) => c.name === 'firebase_uid')) {
+    sqlite.exec('ALTER TABLE users ADD COLUMN firebase_uid TEXT;');
+  }
+
+  const vehicleCols = sqlite.prepare('PRAGMA table_info(vehicles)').all() as Array<{
+    name: string;
+  }>;
+  if (!vehicleCols.some((c) => c.name === 'photo_data_url')) {
+    sqlite.exec('ALTER TABLE vehicles ADD COLUMN photo_data_url TEXT;');
+  }
+
+  sqlite.exec(
     'CREATE INDEX IF NOT EXISTS idx_users_email_lower ON users(LOWER(email));'
   );
-  db.exec(
+  sqlite.exec(
     'CREATE INDEX IF NOT EXISTS idx_users_firebase_uid ON users(firebase_uid);'
   );
 
-  return db;
+  return new SqliteDatabase(sqlite);
+}
+
+export function openDatabase(input: string | OpenDatabaseOptions): Database {
+  const options = typeof input === 'string' ? { dbPath: input } : input;
+  const databaseUrl = options.databaseUrl?.trim();
+  if (databaseUrl) {
+    return createPostgresDatabase(databaseUrl);
+  }
+  const dbPath = options.dbPath ?? path.resolve(process.cwd(), './data/parkping.sqlite');
+  return createSqliteDatabase(dbPath);
+}
+
+export function isUniqueViolation(err: unknown): boolean {
+  const typed = err as { code?: unknown; message?: unknown };
+  return (
+    typed?.code === '23505' ||
+    (typeof typed?.message === 'string' && typed.message.includes('UNIQUE constraint failed'))
+  );
+}
+
+export function uniqueViolationDetail(err: unknown): string {
+  const typed = err as {
+    constraint?: unknown;
+    detail?: unknown;
+    message?: unknown;
+  };
+  return [typed?.constraint, typed?.detail, typed?.message]
+    .filter((part): part is string => typeof part === 'string')
+    .join(' ')
+    .toLowerCase();
+}
+
+const DATABASE_UNAVAILABLE_CODES = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'ETIMEDOUT',
+  'EPIPE',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  '08000',
+  '08001',
+  '08003',
+  '08004',
+  '08006',
+  '08007',
+  '08P01',
+  '53300',
+  '57P01',
+  '57P02',
+  '57P03',
+]);
+
+export function isDatabaseUnavailable(err: unknown): boolean {
+  const typed = err as { code?: unknown; message?: unknown };
+  const code = typeof typed?.code === 'string' ? typed.code : '';
+  if (code && DATABASE_UNAVAILABLE_CODES.has(code)) return true;
+  const message = typeof typed?.message === 'string' ? typed.message.toLowerCase() : '';
+  return (
+    message.includes('connection terminated') ||
+    message.includes('connection timeout') ||
+    message.includes('timeout expired') ||
+    message.includes('connect econnrefused') ||
+    message.includes('the database system is starting up')
+  );
+}
+
+function vehiclePhotoUrl(
+  row: Pick<VehicleRow, 'photo_filename' | 'photo_data_url'>
+): string | null {
+  if (row.photo_filename) return `/uploads/vehicles/${row.photo_filename}`;
+  return row.photo_data_url ?? null;
 }
 
 export function toOwnerProfile(row: UserRow): OwnerProfile {
@@ -182,7 +541,7 @@ export function toOwnerVehicle(row: VehicleRow): OwnerVehicle {
     maskedPlate: maskPlate(row.plate_number),
     vehicleType: row.vehicle_type,
     vehicleLabel: row.vehicle_label,
-    photoUrl: row.photo_filename ? `/uploads/vehicles/${row.photo_filename}` : null,
+    photoUrl: vehiclePhotoUrl(row),
     showOwnerFirstName: row.show_owner_first_name === 1,
     showFullPlate: row.show_full_plate === 1,
     isActive: row.is_active === 1,
@@ -207,7 +566,7 @@ export function toPublicScanVehicle(vehicle: VehicleRow, ownerName: string): Pub
         : maskPlate(vehicle.plate_number),
     ownerDisplayName:
       vehicle.show_owner_first_name === 1 ? extractFirstName(ownerName) : null,
-    photoUrl: vehicle.photo_filename ? `/uploads/vehicles/${vehicle.photo_filename}` : null,
+    photoUrl: vehiclePhotoUrl(vehicle),
     isActive: vehicle.is_active === 1,
     pausedMessage: vehicle.is_active === 1 ? null : vehicle.paused_message,
     presetReasons: PRESET_REASONS.map((r) => ({ ...r })),

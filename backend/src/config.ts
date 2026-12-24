@@ -7,6 +7,7 @@ export interface AppConfig {
   sessionSecret: string;
   cookieSecure: boolean;
   trustProxy: boolean | number | string;
+  databaseUrl: string | null;
   dbPath: string;
   uploadDir: string;
   telegramBotToken: string | null;
@@ -74,6 +75,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
         ? process.env.COOKIE_SECURE.trim().toLowerCase() === 'true'
         : process.env.NODE_ENV === 'production',
     trustProxy: parseTrustProxy(process.env.TRUST_PROXY),
+    databaseUrl: process.env.DATABASE_URL?.trim() || null,
     dbPath: path.resolve(process.cwd(), process.env.DB_PATH ?? './data/parkping.sqlite'),
     uploadDir: path.resolve(process.cwd(), process.env.UPLOAD_DIR ?? './uploads'),
     telegramBotToken: process.env.TELEGRAM_BOT_TOKEN?.trim() || null,

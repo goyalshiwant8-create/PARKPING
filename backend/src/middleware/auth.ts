@@ -1,7 +1,6 @@
 import type { NextFunction, Request, Response } from 'express';
-import type { DatabaseSync } from 'node:sqlite';
 import type { AppConfig } from '../config.js';
-import type { UserRow } from '../db.js';
+import type { Database, UserRow } from '../db.js';
 import { verifySessionToken } from '../utils/crypto.js';
 
 export const SESSION_COOKIE_NAME = 'parkping_session';
@@ -27,9 +26,7 @@ export function extractSessionToken(req: Request): string | null {
   return null;
 }
 
-export function createAuthMiddleware(db: DatabaseSync, config: AppConfig) {
-  const findUserStmt = db.prepare('SELECT * FROM users WHERE id = ?');
-
+export function createAuthMiddleware(db: Database, config: AppConfig) {
   return function requireAuth(
     req: AuthenticatedRequest,
     res: Response,
@@ -51,15 +48,18 @@ export function createAuthMiddleware(db: DatabaseSync, config: AppConfig) {
       return;
     }
 
-    const user = findUserStmt.get(userId) as UserRow | undefined;
-    if (!user) {
-      res.status(401).json({
-        error: { code: 'UNAUTHORIZED', message: 'Account not found' },
-      });
-      return;
-    }
-
-    req.authUser = user;
-    next();
+    void db
+      .get<UserRow>('SELECT * FROM users WHERE id = ?', userId)
+      .then((user) => {
+        if (!user) {
+          res.status(401).json({
+            error: { code: 'UNAUTHORIZED', message: 'Account not found' },
+          });
+          return;
+        }
+        req.authUser = user;
+        next();
+      })
+      .catch(next);
   };
 }

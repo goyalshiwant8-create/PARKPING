@@ -76,6 +76,9 @@ export const defaultNotificationDispatcher: NotificationDispatcher = async ({
         host: config.smtpHost,
         port: config.smtpPort,
         secure: config.smtpSecure,
+        connectionTimeout: 8_000,
+        greetingTimeout: 8_000,
+        socketTimeout: 10_000,
         auth:
           config.smtpUser && config.smtpPass
             ? { user: config.smtpUser, pass: config.smtpPass }

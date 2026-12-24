@@ -25,6 +25,55 @@ export function apiUrl(path: string): string {
   return `${API_BASE}${path.startsWith('/') ? path : `/${path}`}`;
 }
 
+export const WAKE_UP_MESSAGE = 'Waking up server, retrying...';
+const WAKE_UP_RETRY_DELAY_MS = 1500;
+const WAKE_UP_HTTP_STATUSES = new Set([502, 503, 504]);
+
+type ServerWakeUpListener = (waking: boolean, message: string) => void;
+
+const wakeUpListeners = new Set<ServerWakeUpListener>();
+let activeWakeUps = 0;
+
+function emitWakeUpState(): void {
+  const waking = activeWakeUps > 0;
+  for (const listener of wakeUpListeners) {
+    try {
+      listener(waking, WAKE_UP_MESSAGE);
+    } catch {
+      /* listener errors must never break API requests */
+    }
+  }
+}
+
+function beginWakeUp(): void {
+  activeWakeUps += 1;
+  emitWakeUpState();
+}
+
+function endWakeUp(): void {
+  activeWakeUps = Math.max(0, activeWakeUps - 1);
+  emitWakeUpState();
+}
+
+/** Subscribe to cold-start retry state so UIs can show the wake-up message. */
+export function subscribeToServerWakeUp(listener: ServerWakeUpListener): () => void {
+  wakeUpListeners.add(listener);
+  listener(activeWakeUps > 0, WAKE_UP_MESSAGE);
+  return () => {
+    wakeUpListeners.delete(listener);
+  };
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    globalThis.setTimeout(resolve, ms);
+  });
+}
+
+function isWakeUpStatus(status: number): boolean {
+  return WAKE_UP_HTTP_STATUSES.has(status);
+}
+
 /** Resolves a backend-served asset path (e.g. /uploads/vehicles/x.webp) against VITE_API_URL. */
 export function assetUrl(path: string | null | undefined): string {
   if (!path) return '';
@@ -110,10 +159,22 @@ export function isApiError(error: unknown): error is ApiError {
   return error instanceof ApiError;
 }
 
+export function isServerWakeUpError(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return false;
+  if (error.code === 'NETWORK_ERROR' || error.code === 'SERVICE_UNAVAILABLE') return true;
+  return (
+    (error.status === 502 || error.status === 503 || error.status === 504) &&
+    error.code.startsWith('HTTP_')
+  );
+}
+
 export function errorMessage(error: unknown, fallback = 'Something went wrong. Please try again.'): string {
   if (error instanceof ApiError) {
     if (error.code === 'NETWORK_ERROR') {
       return 'Could not reach the ParkPing server. Check your connection and try again.';
+    }
+    if (isServerWakeUpError(error)) {
+      return 'The ParkPing server is waking up. Please try again in a moment.';
     }
     return error.message || fallback;
   }
@@ -131,6 +192,45 @@ type RequestOptions = Omit<RequestInit, 'headers'> & {
   auth?: boolean;
 };
 
+async function fetchWithWakeRetry(
+  url: string,
+  init: RequestInit,
+  canRetry: boolean,
+): Promise<Response> {
+  let firstResponse: Response;
+  try {
+    firstResponse = await fetch(url, init);
+  } catch (firstError) {
+    if (!canRetry) throw firstError;
+    // Render Free sleeps after idle; the first request can fail before the
+    // instance wakes. Retry once after showing a friendly wake-up message.
+    beginWakeUp();
+    try {
+      await delay(WAKE_UP_RETRY_DELAY_MS);
+      return await fetch(url, init);
+    } finally {
+      endWakeUp();
+    }
+  }
+
+  if (!canRetry || !isWakeUpStatus(firstResponse.status)) return firstResponse;
+
+  // Drain the proxy/cold-start error body before retrying the request.
+  try {
+    await firstResponse.text();
+  } catch {
+    /* ignore body read failures */
+  }
+
+  beginWakeUp();
+  try {
+    await delay(WAKE_UP_RETRY_DELAY_MS);
+    return await fetch(url, init);
+  } finally {
+    endWakeUp();
+  }
+}
+
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const { auth = true, headers: providedHeaders, ...init } = options;
   const headers = new Headers(providedHeaders);
@@ -147,13 +247,20 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     if (token) headers.set('Authorization', `Bearer ${token}`);
   }
 
+  const method = (init.method ?? 'GET').toUpperCase();
+  const canRetry = method === 'GET' || method === 'POST';
+
   let response: Response;
   try {
-    response = await fetch(apiUrl(path), {
-      ...init,
-      headers,
-      credentials: 'include',
-    });
+    response = await fetchWithWakeRetry(
+      apiUrl(path),
+      {
+        ...init,
+        headers,
+        credentials: 'include',
+      },
+      canRetry,
+    );
   } catch {
     throw new ApiError(
       0,
@@ -173,11 +280,17 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   }
 
   if (!response.ok) {
-    const errorBody = (payload as ApiErrorResponse | null)?.error;
+    const errorBody =
+      payload && typeof payload === 'object'
+        ? (payload as ApiErrorResponse).error
+        : undefined;
+    const fallbackMessage = isWakeUpStatus(response.status)
+      ? 'The ParkPing server is waking up. Please try again in a moment.'
+      : `Request failed with status ${response.status}.`;
     throw new ApiError(
       response.status,
       errorBody?.code ?? `HTTP_${response.status}`,
-      errorBody?.message ?? `Request failed with status ${response.status}.`,
+      errorBody?.message ?? fallbackMessage,
       errorBody?.details,
     );
   }

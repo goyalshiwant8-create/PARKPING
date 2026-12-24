@@ -13,14 +13,20 @@ export class InvalidImageError extends Error {
   }
 }
 
+export interface SanitizedVehiclePhoto {
+  filename: string;
+  dataUrl: string;
+  buffer: Buffer;
+}
+
 /**
  * Validates image bytes, resizes to safe dimensions, converts to WebP,
  * and omits all EXIF/GPS/camera metadata by not calling withMetadata().
+ *
+ * The processed WebP is returned as a base64 data URI so it can be persisted
+ * directly in PostgreSQL/SQLite and survive ephemeral-disk restarts.
  */
-export async function sanitizeAndSaveVehiclePhoto(
-  buffer: Buffer,
-  uploadDir: string
-): Promise<{ filename: string; publicUrl: string }> {
+export async function sanitizeVehiclePhoto(buffer: Buffer): Promise<SanitizedVehiclePhoto> {
   if (!buffer || buffer.length === 0) {
     throw new InvalidImageError('Uploaded image file is empty');
   }
@@ -39,12 +45,6 @@ export async function sanitizeAndSaveVehiclePhoto(
     throw new InvalidImageError('Only JPG, PNG, WebP, or HEIC/AVIF images are allowed');
   }
 
-  const vehiclesDir = path.join(uploadDir, 'vehicles');
-  await fs.mkdir(vehiclesDir, { recursive: true });
-
-  const filename = `${crypto.randomUUID()}.webp`;
-  const targetPath = path.join(vehiclesDir, filename);
-
   // Rotate applies orientation before stripping EXIF metadata completely.
   const sanitizedBuffer = await sharp(buffer, { limitInputPixels: 40_000_000 })
     .rotate()
@@ -57,14 +57,24 @@ export async function sanitizeAndSaveVehiclePhoto(
     .webp({ quality: 82 })
     .toBuffer();
 
-  await fs.writeFile(targetPath, sanitizedBuffer);
+  const filename = `${crypto.randomUUID()}.webp`;
+  const dataUrl = `data:image/webp;base64,${sanitizedBuffer.toString('base64')}`;
 
+  return { filename, dataUrl, buffer: sanitizedBuffer };
+}
+
+export function parseImageDataUrl(
+  dataUrl: string
+): { mimeType: string; buffer: Buffer } | null {
+  const match = /^data:(image\/[a-z0-9.+-]+);base64,(.+)$/i.exec(dataUrl.trim());
+  if (!match) return null;
   return {
-    filename,
-    publicUrl: `/uploads/vehicles/${filename}`,
+    mimeType: match[1]!.toLowerCase(),
+    buffer: Buffer.from(match[2]!, 'base64'),
   };
 }
 
+/** Deletes legacy on-disk photo files. DB-backed photos are removed with the row/column. */
 export async function deleteVehiclePhotoFile(
   uploadDir: string,
   filename: string | null | undefined

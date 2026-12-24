@@ -1,6 +1,6 @@
 # ParkPing Backend
 
-Privacy-first parking QR backend API (Node.js + Express + TypeScript + `node:sqlite` + `sharp`).
+Privacy-first parking QR backend API (Node.js + Express + TypeScript + PostgreSQL via `pg` with `node:sqlite` local fallback + `sharp`).
 
 ## Setup & Run
 
@@ -18,6 +18,7 @@ Server starts on `http://localhost:4000` (see `GET /api/health`).
 
 Required production environment variables:
 
+- `DATABASE_URL` — PostgreSQL connection string (free Neon/Supabase/Render Postgres). Required on Render Free so users, vehicles, QR tokens, alerts, and base64 WebP vehicle photos survive restarts and cold sleeps. Leave unset locally to use SQLite (`DB_PATH`).
 - `SESSION_SECRET` — long random string used to sign 30-day session tokens.
 - `FRONTEND_ORIGIN` — public URL of the frontend (used for CORS, QR scan links, and reply links).
 - `TRUST_PROXY=1` behind Render/Railway/Vercel/Nginx so per-IP rate limiting sees real client IPs.

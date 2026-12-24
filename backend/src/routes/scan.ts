@@ -1,12 +1,12 @@
 import crypto from 'node:crypto';
 import type { Request, Response } from 'express';
 import { Router } from 'express';
-import type { DatabaseSync } from 'node:sqlite';
 import type { AppConfig } from '../config.js';
 import {
   toPublicAlertStatus,
   toPublicScanVehicle,
   type AlertRow,
+  type Database,
   type UserRow,
   type VehicleRow,
 } from '../db.js';
@@ -25,7 +25,7 @@ function safeStringEqual(a: string, b: string): boolean {
 }
 
 export function createScanRouter(
-  db: DatabaseSync,
+  db: Database,
   config: AppConfig,
   scanLimiter: SlidingWindowRateLimiter,
   globalIpLimiter: SlidingWindowRateLimiter,
@@ -33,29 +33,31 @@ export function createScanRouter(
 ): Router {
   const router = Router();
 
-  router.get('/:token', (req: Request, res: Response) => {
-    const token = String(req.params.token);
-    const row = db
-      .prepare(
+  router.get(
+    '/:token',
+    asyncHandler(async (req: Request, res: Response) => {
+      const token = String(req.params.token);
+      const row = await db.get<VehicleRow & { owner_name: string }>(
         `SELECT v.*, u.name AS owner_name
          FROM vehicles v
          JOIN users u ON u.id = v.user_id
-         WHERE v.qr_token = ?`
-      )
-      .get(token) as (VehicleRow & { owner_name: string }) | undefined;
+         WHERE v.qr_token = ?`,
+        token
+      );
 
-    if (!row) {
-      res.status(404).json({
-        error: {
-          code: 'QR_NOT_FOUND',
-          message: 'This parking QR code is invalid or has been replaced.',
-        },
-      });
-      return;
-    }
+      if (!row) {
+        res.status(404).json({
+          error: {
+            code: 'QR_NOT_FOUND',
+            message: 'This parking QR code is invalid or has been replaced.',
+          },
+        });
+        return;
+      }
 
-    res.status(200).json(toPublicScanVehicle(row, row.owner_name));
-  });
+      res.status(200).json(toPublicScanVehicle(row, row.owner_name));
+    })
+  );
 
   router.post(
     '/:token/alert',
@@ -73,9 +75,10 @@ export function createScanRouter(
         return;
       }
 
-      const vehicle = db
-        .prepare('SELECT * FROM vehicles WHERE qr_token = ?')
-        .get(token) as VehicleRow | undefined;
+      const vehicle = await db.get<VehicleRow>(
+        'SELECT * FROM vehicles WHERE qr_token = ?',
+        token
+      );
 
       if (!vehicle) {
         res.status(404).json({
@@ -118,9 +121,10 @@ export function createScanRouter(
         return;
       }
 
-      const owner = db
-        .prepare('SELECT * FROM users WHERE id = ?')
-        .get(vehicle.user_id) as UserRow | undefined;
+      const owner = await db.get<UserRow>(
+        'SELECT * FROM users WHERE id = ?',
+        vehicle.user_id
+      );
       if (!owner) {
         res.status(404).json({
           error: { code: 'QR_NOT_FOUND', message: 'Vehicle owner account not found' },
@@ -133,13 +137,12 @@ export function createScanRouter(
       const ownerReplyToken = generateOpaqueToken(18);
       const now = new Date().toISOString();
 
-      db.prepare(
+      await db.run(
         `INSERT INTO alerts (
           id, vehicle_id, reason_code, message, scanner_hint, status,
           quick_reply_code, owner_reply_text, scanner_view_token, owner_reply_token,
           delivery_channels_json, created_at, replied_at
-        ) VALUES (?, ?, ?, ?, ?, 'sent', NULL, NULL, ?, ?, '["in_app"]', ?, NULL)`
-      ).run(
+        ) VALUES (?, ?, ?, ?, ?, 'sent', NULL, NULL, ?, ?, '["in_app"]', ?, NULL)`,
         alertId,
         vehicle.id,
         parsed.data.reasonCode,
@@ -150,76 +153,102 @@ export function createScanRouter(
         now
       );
 
-      const insertedAlert = db
-        .prepare('SELECT * FROM alerts WHERE id = ?')
-        .get(alertId) as unknown as AlertRow;
-
-      // Notification failures must never lose the saved alert or fail the scanner request.
-      let deliveryChannels: NotificationChannel[] = ['in_app'];
-      try {
-        deliveryChannels = await dispatcher({
-          config,
-          owner,
-          vehicle,
-          alert: insertedAlert,
-        });
-      } catch (err) {
-        console.error('[ParkPing] Notification dispatch failed:', err);
-      }
-
-      db.prepare('UPDATE alerts SET delivery_channels_json = ? WHERE id = ?').run(
-        JSON.stringify(deliveryChannels),
+      const insertedAlert = await db.get<AlertRow>(
+        'SELECT * FROM alerts WHERE id = ?',
         alertId
       );
+      if (!insertedAlert) throw new Error('Could not load created alert');
+
+      // Return 201 immediately so the scanner sees "Waiting for the owner..." in <100ms
+      // instead of blocking on external Telegram/SMTP network calls (Render Free stalls SMTP).
+      const initialChannels: NotificationChannel[] = [];
+      if (owner.notify_in_app === 1) initialChannels.push('in_app');
+      if (config.telegramBotToken && owner.notify_telegram === 1 && owner.telegram_chat_id) {
+        initialChannels.push('telegram');
+      }
+      if (config.smtpHost && owner.notify_email === 1 && owner.email) {
+        initialChannels.push('email');
+      }
+
+      await db.run(
+        'UPDATE alerts SET delivery_channels_json = ? WHERE id = ?',
+        JSON.stringify(initialChannels),
+        alertId
+      );
+
+      // Dispatch notifications asynchronously in the background and update recorded channels once done.
+      void dispatcher({
+        config,
+        owner,
+        vehicle,
+        alert: insertedAlert,
+      })
+        .then(async (deliveryChannels) => {
+          try {
+            await db.run(
+              'UPDATE alerts SET delivery_channels_json = ? WHERE id = ?',
+              JSON.stringify(deliveryChannels),
+              alertId
+            );
+          } catch (updateErr) {
+            console.error('[ParkPing] Failed to update delivery channels:', updateErr);
+          }
+        })
+        .catch((err) => {
+          console.error('[ParkPing] Notification dispatch failed:', err);
+        });
 
       res.status(201).json({
         alertId,
         scannerViewToken,
         status: 'sent',
-        deliveryChannels,
+        deliveryChannels: initialChannels,
         createdAt: now,
       });
     })
   );
 
-  router.get('/:token/alerts/:alertId', (req: Request, res: Response) => {
-    const token = String(req.params.token);
-    const alertId = String(req.params.alertId);
-    const viewToken =
-      typeof req.query.viewToken === 'string' ? req.query.viewToken.trim() : '';
+  router.get(
+    '/:token/alerts/:alertId',
+    asyncHandler(async (req: Request, res: Response) => {
+      const token = String(req.params.token);
+      const alertId = String(req.params.alertId);
+      const viewToken =
+        typeof req.query.viewToken === 'string' ? req.query.viewToken.trim() : '';
 
-    if (!viewToken) {
-      res.status(403).json({
-        error: { code: 'FORBIDDEN', message: 'viewToken query parameter is required' },
-      });
-      return;
-    }
+      if (!viewToken) {
+        res.status(403).json({
+          error: { code: 'FORBIDDEN', message: 'viewToken query parameter is required' },
+        });
+        return;
+      }
 
-    const alert = db
-      .prepare(
+      const alert = await db.get<AlertRow>(
         `SELECT a.*
          FROM alerts a
          JOIN vehicles v ON v.id = a.vehicle_id
-         WHERE a.id = ? AND v.qr_token = ?`
-      )
-      .get(alertId, token) as AlertRow | undefined;
+         WHERE a.id = ? AND v.qr_token = ?`,
+        alertId,
+        token
+      );
 
-    if (!alert) {
-      res.status(404).json({
-        error: { code: 'NOT_FOUND', message: 'Alert not found' },
-      });
-      return;
-    }
+      if (!alert) {
+        res.status(404).json({
+          error: { code: 'NOT_FOUND', message: 'Alert not found' },
+        });
+        return;
+      }
 
-    if (!safeStringEqual(viewToken, alert.scanner_view_token)) {
-      res.status(403).json({
-        error: { code: 'FORBIDDEN', message: 'Invalid alert view token' },
-      });
-      return;
-    }
+      if (!safeStringEqual(viewToken, alert.scanner_view_token)) {
+        res.status(403).json({
+          error: { code: 'FORBIDDEN', message: 'Invalid alert view token' },
+        });
+        return;
+      }
 
-    res.status(200).json(toPublicAlertStatus(alert));
-  });
+      res.status(200).json(toPublicAlertStatus(alert));
+    })
+  );
 
   return router;
 }

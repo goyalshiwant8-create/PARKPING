@@ -18,8 +18,9 @@ const server = app.listen(config.port, () => {
 function shutdown(): void {
   stopTelegramPolling();
   server.close(() => {
-    close();
-    process.exit(0);
+    void close()
+      .catch((err) => console.error('[ParkPing] Error while closing database:', err))
+      .finally(() => process.exit(0));
   });
 }
 

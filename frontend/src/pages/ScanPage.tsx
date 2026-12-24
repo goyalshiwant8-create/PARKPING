@@ -20,7 +20,13 @@ import type {
   PublicAlertStatus,
   PublicScanVehicle,
 } from '../lib/types';
-import { api, assetUrl, errorMessage, isApiError } from '../lib/api';
+import {
+  api,
+  assetUrl,
+  errorMessage,
+  isApiError,
+  isServerWakeUpError,
+} from '../lib/api';
 import {
   CHANNEL_LABEL,
   REASON_META,
@@ -53,6 +59,7 @@ interface StoredAlert {
 interface LoadFailure {
   message: string;
   invalid: boolean;
+  waking: boolean;
 }
 
 const STORAGE_PREFIX = 'parkping_scan_alert:';
@@ -150,7 +157,7 @@ export default function ScanPage() {
 
     if (!qrToken) {
       setLoading(false);
-      setLoadError({ message: 'This QR link is incomplete.', invalid: true });
+      setLoadError({ message: 'This QR link is incomplete.', invalid: true, waking: false });
       return () => {
         cancelled = true;
       };
@@ -168,11 +175,17 @@ export default function ScanPage() {
       .catch((error: unknown) => {
         if (cancelled) return;
         const apiError = isApiError(error) ? error : null;
-        const invalid =
-          apiError?.status === 404 || apiError?.code === 'QR_NOT_FOUND';
+        const waking = isServerWakeUpError(error);
+        // Only a structured QR_NOT_FOUND from the API means the sticker is stale.
+        // Proxy/network 5xx or 404 HTML responses during a Render cold start must
+        // stay retryable instead of showing "This parking QR is not available".
+        const invalid = !waking && apiError?.code === 'QR_NOT_FOUND';
         setLoadError({
-          message: errorMessage(error, 'Could not load this parking QR.'),
+          message: waking
+            ? 'The ParkPing server is waking up. Tap Try again in a few seconds.'
+            : errorMessage(error, 'Could not load this parking QR.'),
           invalid,
+          waking,
         });
       })
       .finally(() => {
@@ -219,13 +232,13 @@ export default function ScanPage() {
         if (cancelled) return;
         if (
           isApiError(error) &&
-          (error.status === 403 || error.status === 404 || error.code === 'NOT_FOUND')
+          (error.code === 'FORBIDDEN' || error.code === 'NOT_FOUND')
         ) {
           setPollError(errorMessage(error, 'This alert is no longer available.'));
           stopped = true;
           return;
         }
-        // Network hiccups are retried silently on the next tick.
+        // Network hiccups and cold-start wake-ups are retried silently on the next tick.
       }
 
       if (!cancelled && !stopped) {
@@ -284,7 +297,11 @@ export default function ScanPage() {
         setSendError(errorMessage(error, 'Alerts are paused for this vehicle.'));
         setReloadKey((value) => value + 1);
       } else {
-        setSendError(errorMessage(error, 'Could not send your alert. Please try again.'));
+        setSendError(
+          isServerWakeUpError(error)
+            ? 'The ParkPing server is waking up. Please try again in a moment.'
+            : errorMessage(error, 'Could not send your alert. Please try again.'),
+        );
         if (isApiError(error) && error.code === 'RATE_LIMITED') {
           setCooldown(error.retryAfterSeconds ?? 30);
         }
@@ -335,7 +352,11 @@ export default function ScanPage() {
                 )}
               </div>
               <h1 className="mt-4 font-display text-xl font-extrabold tracking-tight text-ink">
-                {loadError.invalid ? 'This parking QR is not available' : 'Could not load this QR'}
+                {loadError.invalid
+                  ? 'This parking QR is not available'
+                  : loadError.waking
+                    ? 'Server is waking up'
+                    : 'Could not load this QR'}
               </h1>
               <p className="mt-2 text-sm leading-6 text-ink-muted">{loadError.message}</p>
               <div className="mt-5 flex flex-col justify-center gap-2 sm:flex-row">

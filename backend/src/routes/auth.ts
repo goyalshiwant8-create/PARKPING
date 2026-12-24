@@ -1,9 +1,15 @@
 import crypto from 'node:crypto';
 import type { CookieOptions, Request, Response } from 'express';
 import { Router } from 'express';
-import type { DatabaseSync } from 'node:sqlite';
 import type { AppConfig } from '../config.js';
-import { toOwnerProfile, type UserRow } from '../db.js';
+import {
+  isDatabaseUnavailable,
+  isUniqueViolation,
+  toOwnerProfile,
+  uniqueViolationDetail,
+  type Database,
+  type UserRow,
+} from '../db.js';
 import {
   createAuthMiddleware,
   SESSION_COOKIE_NAME,
@@ -54,8 +60,8 @@ function normalizeEmail(email: string | null | undefined): string | null {
   return cleaned || null;
 }
 
-export function createUserInDb(
-  db: DatabaseSync,
+export async function createUserInDb(
+  db: Database,
   input: {
     name: string;
     phone: string;
@@ -63,7 +69,7 @@ export function createUserInDb(
     email?: string;
     telegramChatId?: string;
   }
-): UserRow {
+): Promise<UserRow> {
   const normalizedPhone = normalizePhone(input.phone);
   if (!normalizedPhone) {
     throw Object.assign(new Error('Invalid mobile number format'), {
@@ -72,9 +78,10 @@ export function createUserInDb(
     });
   }
 
-  const existing = db
-    .prepare('SELECT id FROM users WHERE phone = ?')
-    .get(normalizedPhone) as { id: string } | undefined;
+  const existing = await db.get<{ id: string }>(
+    'SELECT id FROM users WHERE phone = ?',
+    normalizedPhone
+  );
   if (existing) {
     throw Object.assign(
       new Error('An account with this mobile number already exists'),
@@ -85,9 +92,10 @@ export function createUserInDb(
   // Emails are stored normalized so Firebase email-link login is deterministic.
   const normalizedEmail = normalizeEmail(input.email);
   if (normalizedEmail) {
-    const existingEmail = db
-      .prepare('SELECT id FROM users WHERE LOWER(email) = ? LIMIT 1')
-      .get(normalizedEmail) as { id: string } | undefined;
+    const existingEmail = await db.get<{ id: string }>(
+      'SELECT id FROM users WHERE LOWER(email) = ? LIMIT 1',
+      normalizedEmail
+    );
     if (existingEmail) {
       throw Object.assign(
         new Error('An account with this email already exists'),
@@ -101,12 +109,11 @@ export function createUserInDb(
   const passwordHash = hashPassword(input.password);
 
   try {
-    db.prepare(
+    await db.run(
       `INSERT INTO users (
         id, name, phone, email, password_hash, telegram_chat_id,
         notify_telegram, notify_email, notify_in_app, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 1, 1, 1, ?)`
-    ).run(
+      ) VALUES (?, ?, ?, ?, ?, ?, 1, 1, 1, ?)`,
       id,
       input.name.trim(),
       normalizedPhone,
@@ -116,126 +123,144 @@ export function createUserInDb(
       now
     );
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    if (message.includes('UNIQUE constraint failed: users.phone')) {
-      throw Object.assign(
-        new Error('An account with this mobile number already exists'),
-        { code: 'PHONE_ALREADY_EXISTS', status: 409 }
-      );
+    if (isUniqueViolation(err)) {
+      const detail = uniqueViolationDetail(err);
+      if (detail.includes('phone')) {
+        throw Object.assign(
+          new Error('An account with this mobile number already exists'),
+          { code: 'PHONE_ALREADY_EXISTS', status: 409 }
+        );
+      }
+      if (detail.includes('email')) {
+        throw Object.assign(
+          new Error('An account with this email already exists'),
+          { code: 'EMAIL_ALREADY_EXISTS', status: 409 }
+        );
+      }
     }
     throw err;
   }
 
-  return db.prepare('SELECT * FROM users WHERE id = ?').get(id) as unknown as UserRow;
+  const created = await db.get<UserRow>('SELECT * FROM users WHERE id = ?', id);
+  if (!created) throw new Error('Could not load created account');
+  return created;
 }
 
 export function createAuthRouter(
-  db: DatabaseSync,
+  db: Database,
   config: AppConfig,
   authLimiter: SlidingWindowRateLimiter
 ): Router {
   const router = Router();
   const requireAuth = createAuthMiddleware(db, config);
 
-  router.post('/register', (req: Request, res: Response) => {
-    const clientIp = req.ip || 'unknown';
-    const limit = authLimiter.consume(`register:${clientIp}`);
-    if (!limit.allowed) {
-      res.setHeader('Retry-After', String(limit.retryAfterSeconds));
-      res.status(429).json({
-        error: {
-          code: 'RATE_LIMITED',
-          message: 'Too many registration attempts. Please try again shortly.',
-          details: { retryAfterSeconds: limit.retryAfterSeconds },
-        },
-      });
-      return;
-    }
+  router.post(
+    '/register',
+    asyncHandler(async (req: Request, res: Response) => {
+      const clientIp = req.ip || 'unknown';
+      const limit = authLimiter.consume(`register:${clientIp}`);
+      if (!limit.allowed) {
+        res.setHeader('Retry-After', String(limit.retryAfterSeconds));
+        res.status(429).json({
+          error: {
+            code: 'RATE_LIMITED',
+            message: 'Too many registration attempts. Please try again shortly.',
+            details: { retryAfterSeconds: limit.retryAfterSeconds },
+          },
+        });
+        return;
+      }
 
-    const parsed = registerSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({
-        error: {
-          code: 'VALIDATION_ERROR',
-          message: parsed.error.issues[0]?.message ?? 'Invalid registration data',
-          details: parsed.error.flatten(),
-        },
-      });
-      return;
-    }
+      const parsed = registerSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: {
+            code: 'VALIDATION_ERROR',
+            message: parsed.error.issues[0]?.message ?? 'Invalid registration data',
+            details: parsed.error.flatten(),
+          },
+        });
+        return;
+      }
 
-    try {
-      const userRow = createUserInDb(db, parsed.data);
+      try {
+        const userRow = await createUserInDb(db, parsed.data);
+        const token = signSessionToken(userRow.id, config.sessionSecret);
+        res.cookie(SESSION_COOKIE_NAME, token, sessionCookieOptions(config.cookieSecure));
+        res.status(201).json({
+          token,
+          user: toOwnerProfile(userRow),
+        });
+      } catch (err) {
+        if (isDatabaseUnavailable(err)) throw err;
+        const typed = err as { status?: number; code?: string; message?: string };
+        res.status(typed.status ?? 500).json({
+          error: {
+            code: typed.code ?? 'INTERNAL_ERROR',
+            message: typed.message ?? 'Could not create account',
+          },
+        });
+      }
+    })
+  );
+
+  router.post(
+    '/login',
+    asyncHandler(async (req: Request, res: Response) => {
+      const clientIp = req.ip || 'unknown';
+      const limit = authLimiter.consume(`login:${clientIp}`);
+      if (!limit.allowed) {
+        res.setHeader('Retry-After', String(limit.retryAfterSeconds));
+        res.status(429).json({
+          error: {
+            code: 'RATE_LIMITED',
+            message: 'Too many login attempts. Please wait before retrying.',
+            details: { retryAfterSeconds: limit.retryAfterSeconds },
+          },
+        });
+        return;
+      }
+
+      const parsed = loginSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: {
+            code: 'VALIDATION_ERROR',
+            message: 'Mobile number and password are required',
+            details: parsed.error.flatten(),
+          },
+        });
+        return;
+      }
+
+      const normalizedPhone = normalizePhone(parsed.data.phone);
+      if (!normalizedPhone) {
+        res.status(401).json({
+          error: { code: 'UNAUTHORIZED', message: 'Invalid mobile number or password' },
+        });
+        return;
+      }
+
+      const userRow = await db.get<UserRow>(
+        'SELECT * FROM users WHERE phone = ?',
+        normalizedPhone
+      );
+
+      if (!userRow || !verifyPassword(parsed.data.password, userRow.password_hash)) {
+        res.status(401).json({
+          error: { code: 'UNAUTHORIZED', message: 'Invalid mobile number or password' },
+        });
+        return;
+      }
+
       const token = signSessionToken(userRow.id, config.sessionSecret);
       res.cookie(SESSION_COOKIE_NAME, token, sessionCookieOptions(config.cookieSecure));
-      res.status(201).json({
+      res.status(200).json({
         token,
         user: toOwnerProfile(userRow),
       });
-    } catch (err) {
-      const typed = err as { status?: number; code?: string; message?: string };
-      res.status(typed.status ?? 500).json({
-        error: {
-          code: typed.code ?? 'INTERNAL_ERROR',
-          message: typed.message ?? 'Could not create account',
-        },
-      });
-    }
-  });
-
-  router.post('/login', (req: Request, res: Response) => {
-    const clientIp = req.ip || 'unknown';
-    const limit = authLimiter.consume(`login:${clientIp}`);
-    if (!limit.allowed) {
-      res.setHeader('Retry-After', String(limit.retryAfterSeconds));
-      res.status(429).json({
-        error: {
-          code: 'RATE_LIMITED',
-          message: 'Too many login attempts. Please wait before retrying.',
-          details: { retryAfterSeconds: limit.retryAfterSeconds },
-        },
-      });
-      return;
-    }
-
-    const parsed = loginSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({
-        error: {
-          code: 'VALIDATION_ERROR',
-          message: 'Mobile number and password are required',
-          details: parsed.error.flatten(),
-        },
-      });
-      return;
-    }
-
-    const normalizedPhone = normalizePhone(parsed.data.phone);
-    if (!normalizedPhone) {
-      res.status(401).json({
-        error: { code: 'UNAUTHORIZED', message: 'Invalid mobile number or password' },
-      });
-      return;
-    }
-
-    const userRow = db
-      .prepare('SELECT * FROM users WHERE phone = ?')
-      .get(normalizedPhone) as UserRow | undefined;
-
-    if (!userRow || !verifyPassword(parsed.data.password, userRow.password_hash)) {
-      res.status(401).json({
-        error: { code: 'UNAUTHORIZED', message: 'Invalid mobile number or password' },
-      });
-      return;
-    }
-
-    const token = signSessionToken(userRow.id, config.sessionSecret);
-    res.cookie(SESSION_COOKIE_NAME, token, sessionCookieOptions(config.cookieSecure));
-    res.status(200).json({
-      token,
-      user: toOwnerProfile(userRow),
-    });
-  });
+    })
+  );
 
   router.post(
     '/firebase-login',
@@ -270,15 +295,17 @@ export function createAuthRouter(
         const identity = await verifyFirebaseIdToken(parsed.data.idToken, config);
 
         // Look up by linked firebase_uid first, then fall back to verified email.
-        let userRow = db
-          .prepare('SELECT * FROM users WHERE firebase_uid = ?')
-          .get(identity.uid) as UserRow | undefined;
+        let userRow = await db.get<UserRow>(
+          'SELECT * FROM users WHERE firebase_uid = ?',
+          identity.uid
+        );
 
         if (!userRow) {
           const normalizedFirebaseEmail = identity.email.trim().toLowerCase();
-          const matches = db
-            .prepare('SELECT * FROM users WHERE LOWER(email) = ?')
-            .all(normalizedFirebaseEmail) as unknown as UserRow[];
+          const matches = await db.all<UserRow>(
+            'SELECT * FROM users WHERE LOWER(email) = ?',
+            normalizedFirebaseEmail
+          );
           if (matches.length > 1) {
             res.status(409).json({
               error: {
@@ -304,12 +331,11 @@ export function createAuthRouter(
           const placeholderPhone = `email:${identity.uid.slice(0, 16)}`;
           const randomPasswordHash = hashPassword(crypto.randomBytes(24).toString('hex'));
 
-          db.prepare(
+          await db.run(
             `INSERT INTO users (
               id, name, phone, email, firebase_uid, password_hash, telegram_chat_id,
               notify_telegram, notify_email, notify_in_app, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, NULL, 1, 1, 1, ?)`
-          ).run(
+            ) VALUES (?, ?, ?, ?, ?, ?, NULL, 1, 1, 1, ?)`,
             id,
             defaultName.charAt(0).toUpperCase() + defaultName.slice(1),
             placeholderPhone,
@@ -319,12 +345,13 @@ export function createAuthRouter(
             now
           );
 
-          userRow = db
-            .prepare('SELECT * FROM users WHERE id = ?')
-            .get(id) as unknown as UserRow;
+          const created = await db.get<UserRow>('SELECT * FROM users WHERE id = ?', id);
+          if (!created) throw new Error('Could not load created account');
+          userRow = created;
         } else if (!userRow.firebase_uid) {
           // Bind firebase_uid on first successful Firebase Email Link login.
-          db.prepare('UPDATE users SET firebase_uid = ? WHERE id = ?').run(
+          await db.run(
+            'UPDATE users SET firebase_uid = ? WHERE id = ?',
             identity.uid,
             userRow.id
           );
@@ -335,13 +362,15 @@ export function createAuthRouter(
         // mark the handoff verified so the laptop automatically logs in on its next poll.
         if (parsed.data.handoffCode) {
           const nowIso = new Date().toISOString();
-          const handoffRow = db
-            .prepare(
-              'SELECT code, email, status, expires_at FROM auth_handoffs WHERE code = ?'
-            )
-            .get(parsed.data.handoffCode) as
-            | { code: string; email: string; status: string; expires_at: string }
-            | undefined;
+          const handoffRow = await db.get<{
+            code: string;
+            email: string;
+            status: string;
+            expires_at: string;
+          }>(
+            'SELECT code, email, status, expires_at FROM auth_handoffs WHERE code = ?',
+            parsed.data.handoffCode
+          );
 
           if (
             handoffRow &&
@@ -349,9 +378,11 @@ export function createAuthRouter(
             handoffRow.expires_at > nowIso &&
             handoffRow.email.toLowerCase() === identity.email.toLowerCase()
           ) {
-            db.prepare(
-              "UPDATE auth_handoffs SET status = 'verified', user_id = ? WHERE code = ?"
-            ).run(userRow.id, handoffRow.code);
+            await db.run(
+              "UPDATE auth_handoffs SET status = 'verified', user_id = ? WHERE code = ?",
+              userRow.id,
+              handoffRow.code
+            );
           }
         }
 
@@ -362,6 +393,7 @@ export function createAuthRouter(
           user: toOwnerProfile(userRow),
         });
       } catch (err) {
+        if (isDatabaseUnavailable(err)) throw err;
         const typed = err as { status?: number; code?: string; message?: string };
         res.status(typed.status ?? 500).json({
           error: {
@@ -374,94 +406,109 @@ export function createAuthRouter(
   );
 
   // Starts a cross-device login handoff (laptop requests link -> phone verifies -> laptop auto-logs in).
-  router.post('/handoff/start', (req: Request, res: Response) => {
-    const clientIp = req.ip || 'unknown';
-    const limit = authLimiter.consume(`handoff-start:${clientIp}`);
-    if (!limit.allowed) {
-      res.setHeader('Retry-After', String(limit.retryAfterSeconds));
-      res.status(429).json({
-        error: {
-          code: 'RATE_LIMITED',
-          message: 'Too many login requests. Please wait a moment.',
-          details: { retryAfterSeconds: limit.retryAfterSeconds },
-        },
-      });
-      return;
-    }
+  router.post(
+    '/handoff/start',
+    asyncHandler(async (req: Request, res: Response) => {
+      const clientIp = req.ip || 'unknown';
+      const limit = authLimiter.consume(`handoff-start:${clientIp}`);
+      if (!limit.allowed) {
+        res.setHeader('Retry-After', String(limit.retryAfterSeconds));
+        res.status(429).json({
+          error: {
+            code: 'RATE_LIMITED',
+            message: 'Too many login requests. Please wait a moment.',
+            details: { retryAfterSeconds: limit.retryAfterSeconds },
+          },
+        });
+        return;
+      }
 
-    const parsed = handoffStartSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({
-        error: {
-          code: 'VALIDATION_ERROR',
-          message: parsed.error.issues[0]?.message ?? 'Valid email address required',
-        },
-      });
-      return;
-    }
+      const parsed = handoffStartSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: {
+            code: 'VALIDATION_ERROR',
+            message: parsed.error.issues[0]?.message ?? 'Valid email address required',
+          },
+        });
+        return;
+      }
 
-    const now = Date.now();
-    const handoffCode = generateOpaqueToken(18);
-    const expiresAt = new Date(now + 15 * 60 * 1000).toISOString();
-    const normalizedEmail = parsed.data.email.trim().toLowerCase();
+      const now = Date.now();
+      const handoffCode = generateOpaqueToken(18);
+      const expiresAt = new Date(now + 15 * 60 * 1000).toISOString();
+      const normalizedEmail = parsed.data.email.trim().toLowerCase();
 
-    db.prepare('DELETE FROM auth_handoffs WHERE expires_at <= ?').run(
-      new Date(now).toISOString()
-    );
-    db.prepare(
-      "INSERT INTO auth_handoffs (code, email, status, user_id, expires_at) VALUES (?, ?, 'pending', NULL, ?)"
-    ).run(handoffCode, normalizedEmail, expiresAt);
+      await db.run(
+        'DELETE FROM auth_handoffs WHERE expires_at <= ?',
+        new Date(now).toISOString()
+      );
+      await db.run(
+        "INSERT INTO auth_handoffs (code, email, status, user_id, expires_at) VALUES (?, ?, 'pending', NULL, ?)",
+        handoffCode,
+        normalizedEmail,
+        expiresAt
+      );
 
-    res.status(200).json({ handoffCode, expiresAt });
-  });
+      res.status(200).json({ handoffCode, expiresAt });
+    })
+  );
 
   // Polled by the waiting laptop browser to claim its session once the phone verifies.
-  router.get('/handoff/status', (req: Request, res: Response) => {
-    const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
-    if (!code) {
-      res.status(400).json({
-        error: { code: 'VALIDATION_ERROR', message: 'code query parameter is required' },
+  router.get(
+    '/handoff/status',
+    asyncHandler(async (req: Request, res: Response) => {
+      const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
+      if (!code) {
+        res.status(400).json({
+          error: { code: 'VALIDATION_ERROR', message: 'code query parameter is required' },
+        });
+        return;
+      }
+
+      const row = await db.get<{
+        code: string;
+        status: string;
+        user_id: string | null;
+        expires_at: string;
+      }>(
+        'SELECT code, status, user_id, expires_at FROM auth_handoffs WHERE code = ?',
+        code
+      );
+
+      if (!row || new Date(row.expires_at).getTime() <= Date.now()) {
+        if (row) await db.run('DELETE FROM auth_handoffs WHERE code = ?', row.code);
+        res.status(200).json({ status: 'expired' });
+        return;
+      }
+
+      if (row.status !== 'verified' || !row.user_id) {
+        res.status(200).json({ status: 'pending' });
+        return;
+      }
+
+      const userRow = await db.get<UserRow>(
+        'SELECT * FROM users WHERE id = ?',
+        row.user_id
+      );
+
+      // Single-use: consume the handoff row immediately.
+      await db.run('DELETE FROM auth_handoffs WHERE code = ?', row.code);
+
+      if (!userRow) {
+        res.status(200).json({ status: 'expired' });
+        return;
+      }
+
+      const token = signSessionToken(userRow.id, config.sessionSecret);
+      res.cookie(SESSION_COOKIE_NAME, token, sessionCookieOptions(config.cookieSecure));
+      res.status(200).json({
+        status: 'verified',
+        token,
+        user: toOwnerProfile(userRow),
       });
-      return;
-    }
-
-    const row = db
-      .prepare('SELECT code, status, user_id, expires_at FROM auth_handoffs WHERE code = ?')
-      .get(code) as
-      | { code: string; status: string; user_id: string | null; expires_at: string }
-      | undefined;
-
-    if (!row || new Date(row.expires_at).getTime() <= Date.now()) {
-      if (row) db.prepare('DELETE FROM auth_handoffs WHERE code = ?').run(row.code);
-      res.status(200).json({ status: 'expired' });
-      return;
-    }
-
-    if (row.status !== 'verified' || !row.user_id) {
-      res.status(200).json({ status: 'pending' });
-      return;
-    }
-
-    const userRow = db
-      .prepare('SELECT * FROM users WHERE id = ?')
-      .get(row.user_id) as UserRow | undefined;
-
-    // Single-use: consume the handoff row immediately.
-    db.prepare('DELETE FROM auth_handoffs WHERE code = ?').run(row.code);
-
-    if (!userRow) {
-      res.status(200).json({ status: 'expired' });
-      return;
-    }
-
-    const token = signSessionToken(userRow.id, config.sessionSecret);
-    res.cookie(SESSION_COOKIE_NAME, token, sessionCookieOptions(config.cookieSecure));
-    res.status(200).json({
-      status: 'verified',
-      token,
-      user: toOwnerProfile(userRow),
-    });
-  });
+    })
+  );
 
   router.post('/logout', (_req: Request, res: Response) => {
     res.clearCookie(SESSION_COOKIE_NAME, { path: '/' });
@@ -472,71 +519,78 @@ export function createAuthRouter(
     res.status(200).json({ user: toOwnerProfile(req.authUser!) });
   });
 
-  router.patch('/preferences', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const parsed = updatePreferencesSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({
-        error: {
-          code: 'VALIDATION_ERROR',
-          message: parsed.error.issues[0]?.message ?? 'Invalid preference update',
-          details: parsed.error.flatten(),
-        },
-      });
-      return;
-    }
-
-    const current = req.authUser!;
-    const data = parsed.data;
-    const nextName = data.name ?? current.name;
-    const nextEmail =
-      data.email !== undefined ? normalizeEmail(data.email) : current.email;
-    if (nextEmail && nextEmail !== normalizeEmail(current.email)) {
-      const conflict = db
-        .prepare('SELECT id FROM users WHERE LOWER(email) = ? AND id != ? LIMIT 1')
-        .get(nextEmail, current.id) as { id: string } | undefined;
-      if (conflict) {
-        res.status(409).json({
+  router.patch(
+    '/preferences',
+    requireAuth,
+    asyncHandler<AuthenticatedRequest>(async (req, res) => {
+      const parsed = updatePreferencesSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
           error: {
-            code: 'EMAIL_ALREADY_EXISTS',
-            message: 'Another account already uses this email address',
+            code: 'VALIDATION_ERROR',
+            message: parsed.error.issues[0]?.message ?? 'Invalid preference update',
+            details: parsed.error.flatten(),
           },
         });
         return;
       }
-    }
-    const nextChatId =
-      data.telegramChatId !== undefined ? data.telegramChatId : current.telegram_chat_id;
-    const nextNotifyTelegram =
-      data.notifyTelegram !== undefined
-        ? data.notifyTelegram
-          ? 1
-          : 0
-        : current.notify_telegram;
-    const nextNotifyEmail =
-      data.notifyEmail !== undefined ? (data.notifyEmail ? 1 : 0) : current.notify_email;
-    const nextNotifyInApp =
-      data.notifyInApp !== undefined ? (data.notifyInApp ? 1 : 0) : current.notify_in_app;
 
-    db.prepare(
-      `UPDATE users SET
-        name = ?, email = ?, telegram_chat_id = ?,
-        notify_telegram = ?, notify_email = ?, notify_in_app = ?
-      WHERE id = ?`
-    ).run(
-      nextName,
-      nextEmail,
-      nextChatId,
-      nextNotifyTelegram,
-      nextNotifyEmail,
-      nextNotifyInApp,
-      current.id
-    );
+      const current = req.authUser!;
+      const data = parsed.data;
+      const nextName = data.name ?? current.name;
+      const nextEmail =
+        data.email !== undefined ? normalizeEmail(data.email) : current.email;
+      if (nextEmail && nextEmail !== normalizeEmail(current.email)) {
+        const conflict = await db.get<{ id: string }>(
+          'SELECT id FROM users WHERE LOWER(email) = ? AND id != ? LIMIT 1',
+          nextEmail,
+          current.id
+        );
+        if (conflict) {
+          res.status(409).json({
+            error: {
+              code: 'EMAIL_ALREADY_EXISTS',
+              message: 'Another account already uses this email address',
+            },
+          });
+          return;
+        }
+      }
+      const nextChatId =
+        data.telegramChatId !== undefined ? data.telegramChatId : current.telegram_chat_id;
+      const nextNotifyTelegram =
+        data.notifyTelegram !== undefined
+          ? data.notifyTelegram
+            ? 1
+            : 0
+          : current.notify_telegram;
+      const nextNotifyEmail =
+        data.notifyEmail !== undefined ? (data.notifyEmail ? 1 : 0) : current.notify_email;
+      const nextNotifyInApp =
+        data.notifyInApp !== undefined ? (data.notifyInApp ? 1 : 0) : current.notify_in_app;
 
-    const updated = db
-      .prepare('SELECT * FROM users WHERE id = ?')
-      .get(current.id) as unknown as UserRow;
-    res.status(200).json({ user: toOwnerProfile(updated) });
-  });
+      await db.run(
+        `UPDATE users SET
+          name = ?, email = ?, telegram_chat_id = ?,
+          notify_telegram = ?, notify_email = ?, notify_in_app = ?
+        WHERE id = ?`,
+        nextName,
+        nextEmail,
+        nextChatId,
+        nextNotifyTelegram,
+        nextNotifyEmail,
+        nextNotifyInApp,
+        current.id
+      );
+
+      const updated = await db.get<UserRow>(
+        'SELECT * FROM users WHERE id = ?',
+        current.id
+      );
+      if (!updated) throw new Error('Could not load updated profile');
+      res.status(200).json({ user: toOwnerProfile(updated) });
+    })
+  );
 
   router.post(
     '/telegram/link-code',
@@ -570,15 +624,20 @@ export function createAuthRouter(
       const expiresAt = new Date(now + 15 * 60 * 1000).toISOString();
 
       // Clean up expired codes globally and any previous code for this owner.
-      db.prepare('DELETE FROM telegram_link_codes WHERE expires_at <= ?').run(
+      await db.run(
+        'DELETE FROM telegram_link_codes WHERE expires_at <= ?',
         new Date(now).toISOString()
       );
-      db.prepare('DELETE FROM telegram_link_codes WHERE user_id = ?').run(
+      await db.run(
+        'DELETE FROM telegram_link_codes WHERE user_id = ?',
         req.authUser!.id
       );
-      db.prepare(
-        'INSERT INTO telegram_link_codes (code, user_id, expires_at) VALUES (?, ?, ?)'
-      ).run(code, req.authUser!.id, expiresAt);
+      await db.run(
+        'INSERT INTO telegram_link_codes (code, user_id, expires_at) VALUES (?, ?, ?)',
+        code,
+        req.authUser!.id,
+        expiresAt
+      );
 
       res.status(200).json({
         linkCode: code,
@@ -593,7 +652,7 @@ export function createAuthRouter(
 }
 
 export function createTelegramIntegrationRouter(
-  db: DatabaseSync,
+  db: Database,
   config: AppConfig,
   webhookLimiter: SlidingWindowRateLimiter
 ): Router {

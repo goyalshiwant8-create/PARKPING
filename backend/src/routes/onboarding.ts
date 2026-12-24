@@ -1,15 +1,14 @@
 import type { Request, Response } from 'express';
 import { Router } from 'express';
-import type { DatabaseSync } from 'node:sqlite';
 import type { AppConfig } from '../config.js';
-import { toOwnerProfile, toOwnerVehicle } from '../db.js';
+import { isDatabaseUnavailable, toOwnerProfile, toOwnerVehicle, type Database } from '../db.js';
 import { SESSION_COOKIE_NAME } from '../middleware/auth.js';
 import { handleSinglePhotoUpload } from '../middleware/upload.js';
 import { normalizePhone, signSessionToken } from '../utils/crypto.js';
 import {
   deleteVehiclePhotoFile,
   InvalidImageError,
-  sanitizeAndSaveVehiclePhoto,
+  sanitizeVehiclePhoto,
 } from '../utils/image.js';
 import { SlidingWindowRateLimiter } from '../utils/rateLimit.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
@@ -22,7 +21,7 @@ import { createUserInDb, sessionCookieOptions } from './auth.js';
 import { insertVehicleRecord } from './vehicles.js';
 
 export function createOnboardingRouter(
-  db: DatabaseSync,
+  db: Database,
   config: AppConfig,
   authLimiter: SlidingWindowRateLimiter
 ): Router {
@@ -95,9 +94,10 @@ export function createOnboardingRouter(
         return;
       }
 
-      const existingPhone = db
-        .prepare('SELECT id FROM users WHERE phone = ?')
-        .get(normalizedPhone) as { id: string } | undefined;
+      const existingPhone = await db.get<{ id: string }>(
+        'SELECT id FROM users WHERE phone = ?',
+        normalizedPhone
+      );
       if (existingPhone) {
         res.status(409).json({
           error: {
@@ -110,13 +110,12 @@ export function createOnboardingRouter(
       }
 
       let savedPhotoFilename: string | null = null;
+      let savedPhotoDataUrl: string | null = null;
       if (req.file?.buffer) {
         try {
-          const saved = await sanitizeAndSaveVehiclePhoto(
-            req.file.buffer,
-            config.uploadDir
-          );
-          savedPhotoFilename = saved.filename;
+          const photo = await sanitizeVehiclePhoto(req.file.buffer);
+          savedPhotoFilename = photo.filename;
+          savedPhotoDataUrl = photo.dataUrl;
         } catch (err) {
           if (err instanceof InvalidImageError) {
             res.status(400).json({
@@ -129,18 +128,20 @@ export function createOnboardingRouter(
       }
 
       try {
-        db.exec('BEGIN');
-        const userRow = createUserInDb(db, userParsed.data);
-        const vehicleRow = insertVehicleRecord(db, {
-          userId: userRow.id,
-          plateNumber: vehicleParsed.data.plateNumber,
-          vehicleType: vehicleParsed.data.vehicleType,
-          vehicleLabel: vehicleParsed.data.vehicleLabel,
-          photoFilename: savedPhotoFilename,
-          showOwnerFirstName: vehicleParsed.data.showOwnerFirstName,
-          showFullPlate: vehicleParsed.data.showFullPlate,
+        const { userRow, vehicleRow } = await db.transaction(async (tx) => {
+          const createdUser = await createUserInDb(tx, userParsed.data);
+          const createdVehicle = await insertVehicleRecord(tx, {
+            userId: createdUser.id,
+            plateNumber: vehicleParsed.data.plateNumber,
+            vehicleType: vehicleParsed.data.vehicleType,
+            vehicleLabel: vehicleParsed.data.vehicleLabel,
+            photoFilename: savedPhotoFilename,
+            photoDataUrl: savedPhotoDataUrl,
+            showOwnerFirstName: vehicleParsed.data.showOwnerFirstName,
+            showFullPlate: vehicleParsed.data.showFullPlate,
+          });
+          return { userRow: createdUser, vehicleRow: createdVehicle };
         });
-        db.exec('COMMIT');
 
         const token = signSessionToken(userRow.id, config.sessionSecret);
         res.cookie(SESSION_COOKIE_NAME, token, sessionCookieOptions(config.cookieSecure));
@@ -150,11 +151,7 @@ export function createOnboardingRouter(
           vehicle: toOwnerVehicle(vehicleRow),
         });
       } catch (err) {
-        try {
-          db.exec('ROLLBACK');
-        } catch {
-          // ignore if transaction was not active
-        }
+        if (isDatabaseUnavailable(err)) throw err;
         await deleteVehiclePhotoFile(config.uploadDir, savedPhotoFilename);
         const typed = err as { status?: number; code?: string; message?: string };
         res.status(typed.status ?? 500).json({

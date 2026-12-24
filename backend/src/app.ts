@@ -1,16 +1,23 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import cookieParser from 'cookie-parser';
 import cors from 'cors';
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
 import helmet from 'helmet';
-import type { DatabaseSync } from 'node:sqlite';
 import { loadConfig, type AppConfig } from './config.js';
-import { openDatabase } from './db.js';
+import {
+  isDatabaseUnavailable,
+  isUniqueViolation,
+  openDatabase,
+  type Database,
+} from './db.js';
 import { createAlertsRouter } from './routes/alerts.js';
 import { createAuthRouter, createTelegramIntegrationRouter } from './routes/auth.js';
 import { createOnboardingRouter } from './routes/onboarding.js';
 import { createScanRouter } from './routes/scan.js';
 import { createVehiclesRouter } from './routes/vehicles.js';
+import { asyncHandler } from './utils/asyncHandler.js';
+import { parseImageDataUrl } from './utils/image.js';
 import {
   defaultNotificationDispatcher,
   type NotificationDispatcher,
@@ -19,9 +26,9 @@ import { SlidingWindowRateLimiter } from './utils/rateLimit.js';
 
 export interface AppInstance {
   app: Express;
-  db: DatabaseSync;
+  db: Database;
   config: AppConfig;
-  close: () => void;
+  close: () => Promise<void>;
 }
 
 export interface CreateAppOptions {
@@ -31,7 +38,10 @@ export interface CreateAppOptions {
 
 export function createApp(options: CreateAppOptions = {}): AppInstance {
   const config = loadConfig(options.configOverrides);
-  const db = openDatabase(config.dbPath);
+  const db = openDatabase({
+    databaseUrl: config.databaseUrl,
+    dbPath: config.dbPath,
+  });
   const dispatcher = options.notificationDispatcher ?? defaultNotificationDispatcher;
 
   fs.mkdirSync(config.uploadDir, { recursive: true });
@@ -82,12 +92,36 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   app.use(cookieParser());
   app.use(express.json({ limit: '1mb' }));
 
+  // Legacy local files (if any) are still served directly; photos uploaded in
+  // production are stored in the database and served from the fallback below.
   app.use(
     '/uploads',
     express.static(config.uploadDir, {
       index: false,
       maxAge: '7d',
       fallthrough: true,
+    })
+  );
+
+  app.get(
+    '/uploads/vehicles/:filename',
+    asyncHandler(async (req: Request, res: Response) => {
+      const filename = path.basename(String(req.params.filename));
+      const row = await db.get<{ photo_data_url: string | null }>(
+        'SELECT photo_data_url FROM vehicles WHERE photo_filename = ? LIMIT 1',
+        filename
+      );
+      const parsed = row?.photo_data_url ? parseImageDataUrl(row.photo_data_url) : null;
+      if (!parsed) {
+        res.status(404).json({
+          error: { code: 'NOT_FOUND', message: 'Photo not found' },
+        });
+        return;
+      }
+
+      res.setHeader('Content-Type', parsed.mimeType);
+      res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
+      res.status(200).send(parsed.buffer);
     })
   );
 
@@ -162,7 +196,16 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
       });
       return;
     }
-    if (typeof typed.message === 'string' && typed.message.includes('UNIQUE constraint failed')) {
+    if (isDatabaseUnavailable(err)) {
+      res.status(503).json({
+        error: {
+          code: 'SERVICE_UNAVAILABLE',
+          message: 'The ParkPing server is waking up. Please try again in a moment.',
+        },
+      });
+      return;
+    }
+    if (isUniqueViolation(err)) {
       res.status(409).json({
         error: { code: 'CONFLICT', message: 'That record already exists' },
       });
@@ -182,13 +225,13 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     app,
     db,
     config,
-    close: () => {
+    close: async () => {
       authLimiter.dispose();
       scanLimiter.dispose();
       globalIpLimiter.dispose();
       telegramWebhookLimiter.dispose();
       replyLimiter.dispose();
-      db.close();
+      await db.close();
     },
   };
 }

@@ -6,7 +6,7 @@
 
 | Folder | Description |
 | --- | --- |
-| `backend/` | Node.js + Express + TypeScript API, `node:sqlite`, `sharp` (EXIF/GPS-stripping WebP pipeline), `qrcode`, `zod`, Telegram Bot API, SMTP |
+| `backend/` | Node.js + Express + TypeScript API, PostgreSQL via `pg` (SQLite fallback for local dev), `sharp` (EXIF/GPS-stripping WebP pipeline stored in DB), `qrcode`, `zod`, Telegram Bot API, SMTP |
 | `frontend/` | React 18 + Vite 6 + TypeScript + TailwindCSS SPA with Lamination Card Studio (PNG/SVG/print) |
 | `shared/types.ts` | Shared TypeScript API contract types |
 | `API_CONTRACT.md` | Endpoint contract and ownership rules |
@@ -61,6 +61,7 @@ See `backend/.env.example` and `frontend/.env.example`.
 
 Key backend variables:
 
+- `DATABASE_URL` — PostgreSQL connection string (free Neon/Supabase/Render Postgres, e.g. `postgresql://user:pass@host/db?sslmode=require`). Required on Render Free so data survives restarts/sleep. When unset, local development falls back to SQLite at `DB_PATH` (default `./data/parkping.sqlite`).
 - `SESSION_SECRET` — long random string for signing session tokens (required in production).
 - `FRONTEND_ORIGIN` — public frontend URL (CORS, QR scan links, reply links).
 - `TRUST_PROXY` — reverse-proxy hops (default `1`; set `false` when directly exposed) so per-IP rate limits use real client IPs.
