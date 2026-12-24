@@ -15,12 +15,13 @@ import {
 } from 'lucide-react';
 import { api, errorMessage } from '../lib/api';
 import {
-  checkIsEmailSignInLink,
-  completeEmailSignInLink,
-  extractHandoffCode,
-  getStoredSignInEmail,
+  clearFirebaseSession,
+  createEmailPasswordAccount,
+  getVerifiedEmailIdToken,
   isFirebaseConfigured,
-  sendEmailSignInLink,
+  resendVerificationEmail,
+  sendPasswordReset,
+  signInWithEmailPassword,
 } from '../lib/firebase';
 import { firstName, formatPhoneInput } from '../lib/format';
 import { usePageTitle } from '../lib/usePageTitle';
@@ -34,6 +35,8 @@ interface LoginLocationState {
 }
 
 type AuthTab = 'email' | 'phone' | 'signup';
+type EmailMode = 'login' | 'register';
+type VerificationOrigin = 'login' | 'register';
 
 function isValidPhone(raw: string): boolean {
   const cleaned = raw.trim().replace(/[\s\-().]/g, '');
@@ -54,19 +57,32 @@ function friendlyFirebaseError(err: unknown): string {
   switch (code) {
     case 'auth/invalid-email':
       return 'Enter a valid email address.';
-    case 'auth/expired-action-code':
-      return 'Link expired. Request a new one.';
-    case 'auth/invalid-action-code':
-      return 'Link invalid or already used.';
-    case 'auth/unauthorized-domain':
-    case 'auth/unauthorized-continue-uri':
-      return 'Domain not authorized in Firebase Console.';
-    case 'auth/operation-not-allowed':
-      return 'Enable Email link sign-in in Firebase Console.';
+    case 'auth/missing-email':
+      return 'Enter your email address first.';
+    case 'auth/user-not-found':
+      return 'No account found for this email. Create one instead.';
+    case 'auth/wrong-password':
+      return 'Incorrect password. Try again or use "Forgot password?".';
+    case 'auth/invalid-credential':
+      return 'Incorrect email or password.';
+    case 'auth/email-already-in-use':
+      return 'An account already exists with this email. Try logging in or resetting your password.';
+    case 'auth/weak-password':
+      return 'Password is too weak. Use at least 6 characters.';
     case 'auth/too-many-requests':
-      return 'Too many requests. Wait a moment.';
+      return 'Too many attempts. Please wait a moment and try again.';
+    case 'auth/quota-exceeded':
+      return 'Daily email limit reached. Please try again later.';
+    case 'auth/network-request-failed':
+      return 'Network error. Check your connection and try again.';
+    case 'auth/operation-not-allowed':
+      return 'Enable Email/Password sign-in in Firebase Console.';
+    case 'auth/no-current-user':
+      return 'Please log in again to resend the verification email.';
+    case 'EMAIL_NOT_VERIFIED':
+      return 'Email is not verified yet. Open the link we emailed you, then try again.';
     default:
-      return errorMessage(err, 'Could not verify email link.');
+      return errorMessage(err, 'Could not complete email sign-in.');
   }
 }
 
@@ -79,28 +95,24 @@ export default function LoginPage() {
   const location = useLocation();
 
   const [tab, setTab] = useState<AuthTab>('email');
+  const [emailMode, setEmailMode] = useState<EmailMode>('login');
 
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [email, setEmail] = useState('');
 
-  const [email, setEmail] = useState(() => getStoredSignInEmail() ?? '');
-  const [linkSentTo, setLinkSentTo] = useState<string | null>(null);
-  const [handoffCode, setHandoffCode] = useState<string | null>(null);
-  const [pastedLink, setPastedLink] = useState('');
-  const [showPasteBox, setShowPasteBox] = useState(false);
-  const [verifyingLink, setVerifyingLink] = useState(false);
-  const [needsEmailConfirm, setNeedsEmailConfirm] = useState(false);
-  const [crossDeviceVerified, setCrossDeviceVerified] = useState<{
-    token: string;
-    user: NonNullable<typeof user>;
-  } | null>(null);
+  const [pendingVerificationEmail, setPendingVerificationEmail] = useState<string | null>(null);
+  const [verificationOrigin, setVerificationOrigin] = useState<VerificationOrigin>('login');
+  const [checkingVerification, setCheckingVerification] = useState(false);
+  const [resendingVerification, setResendingVerification] = useState(false);
+  const [resetNotice, setResetNotice] = useState<string | null>(null);
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const verificationAttemptedRef = useRef(false);
+  const verificationCheckRef = useRef(false);
 
   const getDestination = useCallback(
     (fallback = '/dashboard') => {
@@ -115,60 +127,24 @@ export default function LoginPage() {
     [location.state],
   );
 
-  const finishFirebaseLinkVerification = useCallback(
-    async (targetEmail: string, linkUrl = window.location.href) => {
-      setVerifyingLink(true);
-      setError(null);
-      try {
-        const extractedHandoff = extractHandoffCode(linkUrl);
-        const isOpenedOnOtherDevice =
-          Boolean(extractedHandoff) && !getStoredSignInEmail() && linkUrl === window.location.href;
-        const idToken = await completeEmailSignInLink(targetEmail, linkUrl);
-        const response = await api.firebaseLogin(idToken, extractedHandoff);
-        setHandoffCode(null);
-
-        if (isOpenedOnOtherDevice) {
-          // Cross-device verification: show a clean "Verified!" card on the phone
-          // instead of opening the full dashboard here. The waiting laptop logs in automatically.
-          setNeedsEmailConfirm(false);
-          setCrossDeviceVerified({ token: response.token, user: response.user });
-          if (window.location.search) {
-            window.history.replaceState({}, document.title, window.location.pathname);
-          }
-          toast('Verified! Check your laptop.', 'success');
-          return;
-        }
-
-        signIn(response.token, response.user);
-        toast(`Welcome back, ${firstName(response.user.name)}!`, 'success');
-        navigate(getDestination('/dashboard'), { replace: true });
-      } catch (err) {
-        setError(friendlyFirebaseError(err));
-        setNeedsEmailConfirm(false);
-        if (window.location.search) {
-          window.history.replaceState({}, document.title, window.location.pathname);
-        }
-      } finally {
-        setVerifyingLink(false);
-      }
+  const finishFirebaseLogin = useCallback(
+    async (idToken: string, kind: VerificationOrigin) => {
+      const response = await api.firebaseLogin(idToken);
+      void clearFirebaseSession();
+      setPendingVerificationEmail(null);
+      setPassword('');
+      setResetNotice(null);
+      signIn(response.token, response.user);
+      toast(
+        kind === 'register'
+          ? `Account created! Welcome, ${firstName(response.user.name)}!`
+          : `Welcome back, ${firstName(response.user.name)}!`,
+        'success',
+      );
+      navigate(getDestination('/dashboard'), { replace: true });
     },
     [getDestination, navigate, signIn, toast],
   );
-
-  useEffect(() => {
-    if (verificationAttemptedRef.current) return;
-    if (!checkIsEmailSignInLink(window.location.href)) return;
-
-    verificationAttemptedRef.current = true;
-    setTab('email');
-
-    const storedEmail = getStoredSignInEmail();
-    if (storedEmail) {
-      void finishFirebaseLinkVerification(storedEmail);
-    } else {
-      setNeedsEmailConfirm(true);
-    }
-  }, [finishFirebaseLinkVerification]);
 
   const handlePhoneLogin = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -235,66 +211,147 @@ export default function LoginPage() {
     }
   };
 
-  // Poll cross-device handoff status so when the user verifies on their phone,
-  // this laptop browser automatically logs in without touching anything.
-  useEffect(() => {
-    if (!handoffCode || !linkSentTo) return;
-    let cancelled = false;
-
-    const poll = async () => {
-      try {
-        const res = await api.checkHandoffStatus(handoffCode);
-        if (cancelled) return;
-        if (res.status === 'verified') {
-          setHandoffCode(null);
-          signIn(res.token, res.user);
-          toast(`Verified on phone! Welcome, ${firstName(res.user.name)}.`, 'success');
-          navigate(getDestination('/dashboard'), { replace: true });
-        } else if (res.status === 'expired') {
-          setHandoffCode(null);
-        }
-      } catch {
-        /* ignore transient poll failures */
-      }
-    };
-
-    const timer = window.setInterval(() => {
-      void poll();
-    }, 2500);
-
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [getDestination, handoffCode, linkSentTo, navigate, signIn, toast]);
-
-  const handleSendEmailLink = async (event: FormEvent<HTMLFormElement>) => {
+  const handleEmailAuth = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (submitting || verifyingLink) return;
+    if (submitting || checkingVerification) return;
     if (!isValidEmail(email)) {
       setError('Enter a valid email address.');
       return;
     }
-    if (needsEmailConfirm) {
-      await finishFirebaseLinkVerification(email);
+    if (!password) {
+      setError('Enter your password.');
+      return;
+    }
+    if (emailMode === 'register' && password.length < 6) {
+      setError('Password must be at least 6 characters.');
+      return;
+    }
+    if (!isFirebaseConfigured) {
+      setError('Firebase keys missing in `.env`.');
       return;
     }
 
     setSubmitting(true);
     setError(null);
+    setResetNotice(null);
+    const normalized = email.trim().toLowerCase();
     try {
-      const normalized = email.trim().toLowerCase();
-      let newHandoff: string | null = null;
-      try {
-        const h = await api.startHandoff(normalized);
-        newHandoff = h.handoffCode;
-      } catch {
-        /* fall back to standard link if handoff init fails */
+      if (emailMode === 'register') {
+        await createEmailPasswordAccount(normalized, password);
+        setPendingVerificationEmail(normalized);
+        setVerificationOrigin('register');
+        toast('Account created! Check your email to verify.', 'success');
+        return;
       }
-      await sendEmailSignInLink(normalized, newHandoff);
-      setHandoffCode(newHandoff);
-      setLinkSentTo(normalized);
-      toast('Verification link sent.', 'success');
+
+      const result = await signInWithEmailPassword(normalized, password);
+      if (!result.verified || !result.idToken) {
+        setPendingVerificationEmail(normalized);
+        setVerificationOrigin('login');
+        return;
+      }
+
+      await finishFirebaseLogin(result.idToken, 'login');
+    } catch (err) {
+      setError(friendlyFirebaseError(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleContinueAfterVerification = useCallback(async () => {
+    if (verificationCheckRef.current) return;
+    verificationCheckRef.current = true;
+    setCheckingVerification(true);
+    setError(null);
+    try {
+      const idToken = await getVerifiedEmailIdToken();
+      if (!idToken) {
+        setError(
+          'Still not verified. Open the verification link in your email, then tap again.',
+        );
+        return;
+      }
+      await finishFirebaseLogin(idToken, verificationOrigin);
+    } catch (err) {
+      setError(friendlyFirebaseError(err));
+    } finally {
+      verificationCheckRef.current = false;
+      setCheckingVerification(false);
+    }
+  }, [finishFirebaseLogin, verificationOrigin]);
+
+  // Auto-check verification status while the user is on the pending screen.
+  useEffect(() => {
+    if (tab !== 'email' || !pendingVerificationEmail) return;
+    let cancelled = false;
+
+    const check = async () => {
+      if (cancelled || verificationCheckRef.current) return;
+      verificationCheckRef.current = true;
+      try {
+        const idToken = await getVerifiedEmailIdToken();
+        if (cancelled || !idToken) return;
+        await finishFirebaseLogin(idToken, verificationOrigin);
+      } catch {
+        /* Ignore transient poll failures; the manual button surfaces errors. */
+      } finally {
+        verificationCheckRef.current = false;
+      }
+    };
+
+    const timer = window.setInterval(() => {
+      void check();
+    }, 5000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [finishFirebaseLogin, pendingVerificationEmail, tab, verificationOrigin]);
+
+  const handleResendVerification = async () => {
+    if (resendingVerification || !pendingVerificationEmail) return;
+    setResendingVerification(true);
+    setError(null);
+    try {
+      await resendVerificationEmail();
+      toast('Verification email sent again.', 'success');
+    } catch (err) {
+      setError(friendlyFirebaseError(err));
+    } finally {
+      setResendingVerification(false);
+    }
+  };
+
+  const handleChangePendingEmail = () => {
+    void clearFirebaseSession();
+    setPendingVerificationEmail(null);
+    setError(null);
+    setPassword('');
+  };
+
+  const handlePasswordReset = async () => {
+    if (submitting) return;
+    if (!isValidEmail(email)) {
+      setError('Enter your email address first, then click "Forgot password?".');
+      return;
+    }
+    if (!isFirebaseConfigured) {
+      setError('Firebase keys missing in `.env`.');
+      return;
+    }
+
+    setSubmitting(true);
+    setError(null);
+    setResetNotice(null);
+    const normalized = email.trim().toLowerCase();
+    try {
+      await sendPasswordReset(normalized);
+      setResetNotice(
+        `Password reset email sent to ${normalized}. Check your inbox and spam.`,
+      );
+      toast('Password reset email sent.', 'success');
     } catch (err) {
       setError(friendlyFirebaseError(err));
     } finally {
@@ -305,7 +362,26 @@ export default function LoginPage() {
   const switchTab = (next: AuthTab) => {
     setTab(next);
     setError(null);
+    setResetNotice(null);
   };
+
+  const switchEmailMode = (next: EmailMode) => {
+    setEmailMode(next);
+    setError(null);
+    setResetNotice(null);
+  };
+
+  const isCreatingEmailAccount = tab === 'email' && emailMode === 'register' && !pendingVerificationEmail;
+  const heading =
+    tab === 'signup' || isCreatingEmailAccount ? 'Create account' : 'Welcome back';
+  const subtitle =
+    tab === 'signup'
+      ? 'Sign up to generate your QR.'
+      : tab === 'email' && pendingVerificationEmail
+        ? 'Verify your email to finish.'
+        : isCreatingEmailAccount
+          ? 'Sign up with email and password.'
+          : 'Login required before generating QR.';
 
   return (
     <div className="flex min-h-screen flex-col bg-cream">
@@ -333,13 +409,9 @@ export default function LoginPage() {
               </span>
               <div>
                 <h1 className="font-display text-2xl font-extrabold tracking-tight text-ink">
-                  {tab === 'signup' ? 'Create account' : 'Welcome back'}
+                  {heading}
                 </h1>
-                <p className="text-xs text-ink-muted">
-                  {tab === 'signup'
-                    ? 'Sign up to generate your QR.'
-                    : 'Login required before generating QR.'}
-                </p>
+                <p className="text-xs text-ink-muted">{subtitle}</p>
               </div>
             </div>
 
@@ -360,7 +432,7 @@ export default function LoginPage() {
               className="mt-6 grid grid-cols-3 gap-1 rounded-2xl bg-cream p-1 ring-1 ring-inset ring-ink/[0.06]"
             >
               {[
-                { id: 'email' as const, label: 'Email Link', icon: Mail },
+                { id: 'email' as const, label: 'Email', icon: Mail },
                 { id: 'phone' as const, label: 'Mobile', icon: Smartphone },
                 { id: 'signup' as const, label: 'Sign up', icon: UserPlus },
               ].map((item) => {
@@ -388,35 +460,7 @@ export default function LoginPage() {
 
             {tab === 'email' ? (
               <div className="mt-5">
-                {crossDeviceVerified ? (
-                  <div className="space-y-4 rounded-3xl border border-pine/20 bg-mint-50 p-6 text-center">
-                    <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-pine text-cream shadow-sm">
-                      <CheckCircle2 className="h-8 w-8" aria-hidden="true" />
-                    </div>
-                    <div>
-                      <h2 className="font-display text-xl font-extrabold text-ink">Verified!</h2>
-                      <p className="mt-1.5 text-xs leading-5 text-ink-muted">
-                        Your laptop is logging in automatically right now. You can close this tab.
-                      </p>
-                    </div>
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      fullWidth
-                      onClick={() => {
-                        signIn(crossDeviceVerified.token, crossDeviceVerified.user);
-                        navigate(getDestination('/dashboard'), { replace: true });
-                      }}
-                    >
-                      Open Dashboard here instead
-                    </Button>
-                  </div>
-                ) : verifyingLink ? (
-                  <div className="flex flex-col items-center gap-2.5 rounded-2xl border border-pine/15 bg-mint-50 p-6 text-center">
-                    <Loader2 className="h-6 w-6 animate-spin text-pine" aria-hidden="true" />
-                    <p className="text-sm font-bold text-ink">Verifying email link…</p>
-                  </div>
-                ) : linkSentTo ? (
+                {pendingVerificationEmail ? (
                   <div className="space-y-4">
                     <div className="flex items-start gap-2.5 rounded-2xl border border-pine/20 bg-mint-50 p-4">
                       <CheckCircle2
@@ -424,45 +468,34 @@ export default function LoginPage() {
                         aria-hidden="true"
                       />
                       <div className="space-y-1">
-                        <p className="text-xs leading-5 text-ink-muted">
-                          Link sent to <strong className="text-ink">{linkSentTo}</strong>. Open it
-                          on your phone to verify and log in here automatically.
+                        <p className="text-sm font-bold text-ink">
+                          {verificationOrigin === 'register'
+                            ? 'Account created — verify your email'
+                            : 'Verify your email to continue'}
                         </p>
-                        {handoffCode ? (
-                          <p className="flex items-center gap-1.5 text-[11px] font-semibold text-pine">
-                            <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                            Waiting for phone verification…
-                          </p>
-                        ) : null}
+                        <p className="text-xs leading-5 text-ink-muted">
+                          {verificationOrigin === 'register' ? (
+                            <>
+                              We sent a verification link to{' '}
+                              <strong className="text-ink">{pendingVerificationEmail}</strong>. Open
+                              it, then tap “I&apos;ve verified — continue”.
+                            </>
+                          ) : (
+                            <>
+                              Your email{' '}
+                              <strong className="text-ink">{pendingVerificationEmail}</strong> is not
+                              verified yet. Open the verification link in your inbox (check spam
+                              too), or resend it below.
+                            </>
+                          )}
+                        </p>
+                        <p className="flex items-center gap-1.5 text-[11px] font-semibold text-pine">
+                          <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                          Checking for verification automatically…
+                        </p>
                       </div>
                     </div>
-                    <form
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        if (!pastedLink.trim()) {
-                          setError('Paste the link from your Gmail.');
-                          return;
-                        }
-                        void finishFirebaseLinkVerification(linkSentTo, pastedLink.trim());
-                      }}
-                      className="space-y-2.5"
-                    >
-                      <TextInput
-                        type="url"
-                        value={pastedLink}
-                        onChange={(e) => setPastedLink(e.target.value)}
-                        placeholder="Paste Gmail link here (if white screen)"
-                        disabled={submitting || verifyingLink}
-                      />
-                      <Button
-                        type="submit"
-                        fullWidth
-                        loading={verifyingLink}
-                        disabled={submitting || verifyingLink || !pastedLink.trim()}
-                      >
-                        Verify pasted link
-                      </Button>
-                    </form>
+
                     {error ? (
                       <div
                         role="alert"
@@ -471,51 +504,72 @@ export default function LoginPage() {
                         {error}
                       </div>
                     ) : null}
-                    <div className="grid grid-cols-2 gap-2">
-                      <Button
+
+                    <Button
+                      type="button"
+                      fullWidth
+                      size="lg"
+                      loading={checkingVerification}
+                      disabled={resendingVerification}
+                      onClick={() => void handleContinueAfterVerification()}
+                      rightIcon={ArrowRight}
+                    >
+                      I&apos;ve verified — continue
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      fullWidth
+                      loading={resendingVerification}
+                      disabled={checkingVerification}
+                      onClick={() => void handleResendVerification()}
+                    >
+                      Resend verification email
+                    </Button>
+                    <div className="text-center">
+                      <button
                         type="button"
-                        variant="secondary"
-                        size="sm"
-                        disabled={submitting}
-                        loading={submitting}
-                        onClick={async () => {
-                          setSubmitting(true);
-                          setError(null);
-                          try {
-                            await sendEmailSignInLink(linkSentTo, handoffCode);
-                            toast('Link sent again.', 'success');
-                          } catch (err) {
-                            setError(friendlyFirebaseError(err));
-                          } finally {
-                            setSubmitting(false);
-                          }
-                        }}
+                        disabled={checkingVerification || resendingVerification}
+                        onClick={handleChangePendingEmail}
+                        className="text-xs font-semibold text-pine underline underline-offset-2 hover:text-pine-dark disabled:opacity-55"
                       >
-                        Resend
-                      </Button>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => {
-                          setLinkSentTo(null);
-                          setHandoffCode(null);
-                          setPastedLink('');
-                          setError(null);
-                        }}
-                      >
-                        Change email
-                      </Button>
+                        Use a different email
+                      </button>
                     </div>
                   </div>
                 ) : (
-                  <form onSubmit={handleSendEmailLink} noValidate className="space-y-4">
+                  <form onSubmit={handleEmailAuth} noValidate className="space-y-4">
                     {!isFirebaseConfigured ? (
                       <div className="flex items-start gap-2 rounded-2xl border border-amber-300/60 bg-amber-50 p-3 text-xs text-amber-900">
                         <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
                         <span>Firebase keys missing in `.env`.</span>
                       </div>
                     ) : null}
+
+                    <div className="grid grid-cols-2 gap-1 rounded-2xl bg-cream p-1 ring-1 ring-inset ring-ink/[0.06]">
+                      {[
+                        { id: 'login' as const, label: 'Login' },
+                        { id: 'register' as const, label: 'Create account' },
+                      ].map((item) => {
+                        const active = emailMode === item.id;
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            aria-pressed={active}
+                            onClick={() => switchEmailMode(item.id)}
+                            disabled={submitting}
+                            className={`rounded-xl px-2 py-2 text-xs font-bold transition-all duration-200 disabled:opacity-55 ${
+                              active
+                                ? 'bg-white text-pine shadow-sm ring-1 ring-ink/[0.06]'
+                                : 'text-ink-muted hover:text-ink'
+                            }`}
+                          >
+                            {item.label}
+                          </button>
+                        );
+                      })}
+                    </div>
 
                     <Field label="Email address" htmlFor="login-email">
                       <TextInput
@@ -529,6 +583,67 @@ export default function LoginPage() {
                         disabled={submitting}
                       />
                     </Field>
+
+                    <Field
+                      label="Password"
+                      htmlFor="email-password"
+                      hint={
+                        emailMode === 'register'
+                          ? "We'll email you a verification link before your first login."
+                          : undefined
+                      }
+                    >
+                      <div className="relative">
+                        <TextInput
+                          id="email-password"
+                          type={showPassword ? 'text' : 'password'}
+                          value={password}
+                          onChange={(event) => setPassword(event.target.value)}
+                          placeholder={
+                            emailMode === 'register' ? 'Min 6 characters' : 'Your password'
+                          }
+                          autoComplete={
+                            emailMode === 'register' ? 'new-password' : 'current-password'
+                          }
+                          className="pr-12"
+                          disabled={submitting}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowPassword((v) => !v)}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 rounded-xl p-2 text-ink-muted transition hover:bg-ink/5 hover:text-ink"
+                          aria-label={showPassword ? 'Hide password' : 'Show password'}
+                        >
+                          {showPassword ? (
+                            <EyeOff className="h-4 w-4" />
+                          ) : (
+                            <Eye className="h-4 w-4" />
+                          )}
+                        </button>
+                      </div>
+                    </Field>
+
+                    {emailMode === 'login' ? (
+                      <div className="-mt-1 flex justify-end">
+                        <button
+                          type="button"
+                          onClick={() => void handlePasswordReset()}
+                          disabled={submitting || !isFirebaseConfigured}
+                          className="text-xs font-semibold text-pine underline underline-offset-2 hover:text-pine-dark disabled:opacity-55"
+                        >
+                          Forgot password?
+                        </button>
+                      </div>
+                    ) : null}
+
+                    {resetNotice ? (
+                      <div
+                        role="status"
+                        className="rounded-2xl border border-pine/20 bg-mint-50 px-4 py-3 text-xs font-medium text-pine"
+                      >
+                        {resetNotice}
+                      </div>
+                    ) : null}
 
                     {error ? (
                       <div
@@ -547,52 +662,8 @@ export default function LoginPage() {
                       disabled={submitting || !isFirebaseConfigured}
                       rightIcon={ArrowRight}
                     >
-                      {needsEmailConfirm ? 'Verify & login' : 'Send login link'}
+                      {emailMode === 'register' ? 'Create account' : 'Login'}
                     </Button>
-
-                    {!needsEmailConfirm && isFirebaseConfigured ? (
-                      <div className="pt-1 text-center">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setShowPasteBox((v) => !v);
-                            setError(null);
-                          }}
-                          className="text-xs font-semibold text-pine underline underline-offset-2 hover:text-pine-dark"
-                        >
-                          {showPasteBox
-                            ? 'Hide paste link box'
-                            : 'Already got Gmail link? Paste it here'}
-                        </button>
-                        {showPasteBox ? (
-                          <div className="mt-3 space-y-2.5 text-left">
-                            <TextInput
-                              type="url"
-                              value={pastedLink}
-                              onChange={(e) => setPastedLink(e.target.value)}
-                              placeholder="Paste full Gmail link here"
-                              disabled={submitting || verifyingLink}
-                            />
-                            <Button
-                              type="button"
-                              variant="secondary"
-                              fullWidth
-                              loading={verifyingLink}
-                              disabled={submitting || verifyingLink || !pastedLink.trim()}
-                              onClick={() => {
-                                if (!isValidEmail(email)) {
-                                  setError('Enter the same email address above first.');
-                                  return;
-                                }
-                                void finishFirebaseLinkVerification(email, pastedLink.trim());
-                              }}
-                            >
-                              Verify pasted link
-                            </Button>
-                          </div>
-                        ) : null}
-                      </div>
-                    ) : null}
                   </form>
                 )}
               </div>

@@ -75,7 +75,7 @@ Common error codes:
 - `POST /api/auth/logout`
   - **200:** `{ ok: true }`
 - `POST /api/auth/firebase-login`
-  - **Body (JSON):** `{ idToken }` (Firebase Email Link ID token; requires verified email and `FIREBASE_PROJECT_ID`)
+  - **Body (JSON):** `{ idToken }` (Firebase Email + Password ID token; requires verified email and `FIREBASE_PROJECT_ID`)
   - Looks up the owner by linked `firebase_uid` first, then by normalized email (case-insensitive; ambiguous duplicate emails return `409 EMAIL_AMBIGUOUS`). Binds `firebase_uid` on first login.
   - **200:** `AuthSuccessResponse` (`{ token, user }`)
   - **404:** `USER_NOT_FOUND`; **401/400:** token verification failure
@@ -149,7 +149,7 @@ Common error codes:
 
 1. `/` — Landing page explaining privacy-first parking QR + clear **"Generate Your QR"** CTA + Login option.
 2. `/create` — Auth-gated self-service vehicle setup (Vehicle Number, Vehicle Label/Type, Vehicle Photo upload with preview, privacy toggles) -> generates QR & opens Printable/Lamination Card Studio. New-owner sign-up (Mobile Number + Password/PIN + Name) happens on `/login`'s Sign up tab or through the atomic `POST /api/onboarding` API.
-3. `/login` — Owner login (Mobile Number + Password/PIN) plus Firebase Email Link login and Sign up tab.
+3. `/login` — Owner login (Mobile Number + Password/PIN) plus Firebase Email + Password login/reset and Sign up tab.
 4. `/dashboard` — Owner vehicles list, add new vehicle, edit photo/privacy toggles, pause/resume QR, regenerate QR, Lamination Card Studio (high-res PNG / print-ready PDF download), and live Alert Inbox with 1-tap quick replies.
 5. `/v/:token` — **Mobile-first zero-login Scan Page**:
    - Shows car photo, masked plate, vehicle label, paused banner (if paused).

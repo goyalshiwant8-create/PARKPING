@@ -1,6 +1,6 @@
-# Firebase Email Link Login Setup Guide
+# Firebase Email + Password Login Setup Guide
 
-ParkPing now supports **passwordless Email Link login** powered by Firebase Authentication, alongside the existing mobile number + password login.
+ParkPing supports **Email + Password login** powered by Firebase Authentication (with email verification and password reset), alongside the existing mobile number + password login.
 
 Follow these steps to connect your Firebase project:
 
@@ -9,13 +9,11 @@ Follow these steps to connect your Firebase project:
 2. Click **Add project** (or select an existing project).
 3. Give it a name (e.g. `parkping-auth`) and create it.
 
-## 2. Enable Email Link (Passwordless) Sign-In
+## 2. Enable Email/Password Sign-In
 1. In the left sidebar, open **Build → Authentication → Get started**.
 2. Go to the **Sign-in method** tab.
 3. Click **Email/Password**.
-4. Turn **ON** both:
-   - **Enable** (Email/Password)
-   - **Email link (passwordless sign-in)**
+4. Turn **ON** **Email/Password** (Email link/passwordless is not required).
 5. Click **Save**.
 
 ## 3. Add Authorized Domain
@@ -51,8 +49,13 @@ FIREBASE_PROJECT_ID=your-project
 Restart `backend` and `frontend` so Vite and Node pick up the new `.env` values.
 
 ## How Login Works
-1. User enters their email in the **Email Link** tab on `/login` and clicks **Send verification link**.
-2. Firebase sends a one-time magic link to their inbox pointing back to `/login`.
-3. Clicking the link opens `/login`, verifies the email with Firebase, and sends the verified ID token to `POST /api/auth/firebase-login`.
-4. The ParkPing backend cryptographically verifies the token with `firebase-admin`, matches the owner by `firebase_uid` or verified `email`, and starts a normal ParkPing session.
-5. Make sure the owner's email is already saved on their ParkPing account (during `/create` onboarding or in **Dashboard → Settings**).
+1. On the **Email** tab at `/login`, the user can:
+   - **Login** with email + password,
+   - **Create account** (Firebase sends a verification email via `sendEmailVerification`),
+   - Request a **Forgot password?** reset email via `sendPasswordResetEmail`.
+2. If the user logs in before verifying their email, ParkPing shows a pending-verification screen with **Resend verification email**, **I've verified — continue**, and automatic status polling.
+3. Once verified, the frontend gets a fresh Firebase ID token with `auth.currentUser.getIdToken(true)` and sends it to `POST /api/auth/firebase-login`.
+4. The ParkPing backend cryptographically verifies the token with `firebase-admin` (including `email_verified`), matches the owner by `firebase_uid` or verified `email` (auto-creating an account on first email login), and starts a normal ParkPing session.
+
+## Free Tier Note
+Firebase Email + Password with `sendEmailVerification` uses the standard Identity Toolkit email quota (about 1,000 emails/day), instead of the passwordless Email Link quota (about 5 emails/day).

@@ -15,7 +15,7 @@
 ## Features
 
 - **Private by design:** public scan responses use a strict whitelist projection (label, type, masked/full plate, optional first name, photo, preset reasons). No phone, email, Telegram ID, user ID, or full name.
-- **Owner accounts:** mobile + password/PIN login, Firebase Email Link (passwordless) login, 30-day HMAC session tokens via Bearer header or `HttpOnly` cookie.
+- **Owner accounts:** mobile + password/PIN login, Firebase Email + Password login (with email verification and password reset), 30-day HMAC session tokens via Bearer header or `HttpOnly` cookie.
 - **Vehicle management:** add/edit/delete vehicles, EXIF-stripped photo upload, pause/resume QR with custom message, regenerate QR (invalidates old stickers), per-vehicle privacy toggles.
 - **Public scan flow:** zero-login mobile page, 1-tap alert reasons, optional note, live 3-second polling for owner reply, rate limits (3 alerts / 10 min per IP+QR, global IP cap), 429 cooldown UI.
 - **Two-way replies:** in-app inbox, Telegram quick reply, or secret-token reply link; scanner sees the owner reply live.
@@ -73,7 +73,7 @@ Key backend variables:
 Frontend variables:
 
 - `VITE_API_URL` — backend origin when frontend and backend are hosted on different origins (e.g. Vercel frontend + Render backend). Leave empty in dev.
-- `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_APP_ID` — Firebase web config for Email Link login.
+- `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_APP_ID` — Firebase web config for Email + Password login.
 
 ### Telegram Setup
 
@@ -98,7 +98,7 @@ npm run build
 ## Routes
 
 - `/` — landing page
-- `/login` — login, sign up, Firebase Email Link
+- `/login` — login, sign up, Firebase Email + Password
 - `/create` — add a vehicle (auth required)
 - `/dashboard` — vehicles, alert inbox, settings (auth required)
 - `/v/:token` (alias `/scan/:qrId`) — public scan & alert page

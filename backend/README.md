@@ -45,6 +45,6 @@ npm run build
 3. **In-App Inbox:**
    - Always works out of the box with zero external configuration (`GET /api/alerts` + `POST /api/alerts/:alertId/reply`).
 
-## Firebase Email Link Login
+## Firebase Email Login
 
-Set `FIREBASE_PROJECT_ID` to your Firebase project ID. `POST /api/auth/firebase-login` verifies the Firebase ID token and looks up the ParkPing account by linked `firebase_uid` or normalized email. See `../FIREBASE_AUTH_SETUP.md`.
+Set `FIREBASE_PROJECT_ID` to your Firebase project ID. `POST /api/auth/firebase-login` verifies the Firebase ID token (including `email_verified`) and looks up the ParkPing account by linked `firebase_uid` or normalized email. See `../FIREBASE_AUTH_SETUP.md`.
