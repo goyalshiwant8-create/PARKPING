@@ -335,6 +335,21 @@ export interface CreateVehicleInput {
   showFullPlate?: boolean;
 }
 
+export type SupportCategory = 'bug' | 'qr_issue' | 'notifications' | 'account' | 'other';
+
+export interface SubmitSupportReportInput {
+  category: SupportCategory;
+  subject: string;
+  message: string;
+  pageUrl?: string;
+}
+
+export interface SubmitSupportReportResponse {
+  reportId: string;
+  status: 'received';
+  createdAt: string;
+}
+
 export interface UpdateVehicleInput {
   plateNumber?: string;
   vehicleType?: VehicleType;
@@ -540,4 +555,11 @@ export const api = {
         auth: useAuth,
       },
     ),
+
+  /* Support / feedback (logged-in owners only) */
+  submitSupportReport: (input: SubmitSupportReportInput) =>
+    request<SubmitSupportReportResponse>('/api/support', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
 };

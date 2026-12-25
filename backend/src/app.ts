@@ -15,6 +15,7 @@ import { createAlertsRouter } from './routes/alerts.js';
 import { createAuthRouter, createTelegramIntegrationRouter } from './routes/auth.js';
 import { createOnboardingRouter } from './routes/onboarding.js';
 import { createScanRouter } from './routes/scan.js';
+import { createSupportRouter } from './routes/support.js';
 import { createVehiclesRouter } from './routes/vehicles.js';
 import { asyncHandler } from './utils/asyncHandler.js';
 import { parseImageDataUrl } from './utils/image.js';
@@ -57,6 +58,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   );
   const telegramWebhookLimiter = new SlidingWindowRateLimiter(20, 15 * 60 * 1000);
   const replyLimiter = new SlidingWindowRateLimiter(120, 15 * 60 * 1000);
+  const supportLimiter = new SlidingWindowRateLimiter(5, 60 * 60 * 1000);
 
   const app = express();
 
@@ -145,6 +147,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     createScanRouter(db, config, scanLimiter, globalIpLimiter, dispatcher)
   );
   app.use('/api/alerts', createAlertsRouter(db, config, replyLimiter));
+  app.use('/api/support', createSupportRouter(db, config, supportLimiter));
 
   app.use('/api', (_req: Request, res: Response) => {
     res.status(404).json({
@@ -231,6 +234,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
       globalIpLimiter.dispose();
       telegramWebhookLimiter.dispose();
       replyLimiter.dispose();
+      supportLimiter.dispose();
       await db.close();
     },
   };

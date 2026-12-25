@@ -9,6 +9,7 @@ import {
   Download,
   ExternalLink,
   Key,
+  LifeBuoy,
   Link2,
   LogOut,
   Mail,
@@ -24,7 +25,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import type { PushPublicKeyResponse, TelegramLinkCodeResponse } from '../lib/types';
-import type { UpdatePreferencesInput } from '../lib/api';
+import type { SupportCategory, UpdatePreferencesInput } from '../lib/api';
 import { api, errorMessage, isApiError } from '../lib/api';
 import { copyText, formatDate, formatDateTime } from '../lib/format';
 import {
@@ -46,11 +47,21 @@ import {
   Button,
   ConfirmDialog,
   Field,
+  SelectInput,
+  TextArea,
   TextInput,
   Toggle,
 } from './ui';
 
 type PushPermissionState = NotificationPermission | 'unsupported';
+
+const SUPPORT_CATEGORY_OPTIONS: Array<{ value: SupportCategory; label: string }> = [
+  { value: 'bug', label: 'Bug / Error' },
+  { value: 'qr_issue', label: 'QR / Scan issue' },
+  { value: 'notifications', label: 'Push / Telegram / Email' },
+  { value: 'account', label: 'Account / Login' },
+  { value: 'other', label: 'Other' },
+];
 
 interface CollapsibleSectionProps {
   id: string;
@@ -255,6 +266,16 @@ export function SettingsPanel() {
   const [unlinking, setUnlinking] = useState(false);
   const [savingChatId, setSavingChatId] = useState(false);
   const [linkError, setLinkError] = useState<string | null>(null);
+
+  const [supportCategory, setSupportCategory] = useState<SupportCategory>('bug');
+  const [supportSubject, setSupportSubject] = useState('');
+  const [supportMessage, setSupportMessage] = useState('');
+  const [supportSubmitting, setSupportSubmitting] = useState(false);
+  const [supportError, setSupportError] = useState<string | null>(null);
+  const [supportReceipt, setSupportReceipt] = useState<{
+    reportId: string;
+    createdAt: string;
+  } | null>(null);
 
   // Once the owner taps "Open Telegram" and starts the bot, poll/refresh so the
   // Linked badge updates without a manual page reload.
@@ -534,6 +555,63 @@ export function SettingsPanel() {
     }
   };
 
+  const handleSubmitSupportReport = async () => {
+    const trimmedSubject = supportSubject.trim();
+    const trimmedMessage = supportMessage.trim();
+
+    if (trimmedSubject.length < 3) {
+      setSupportError('Please add a short subject (at least 3 characters).');
+      return;
+    }
+    if (trimmedSubject.length > 100) {
+      setSupportError('Subject must be 100 characters or fewer.');
+      return;
+    }
+    if (trimmedMessage.length < 10) {
+      setSupportError('Please describe the problem in at least 10 characters.');
+      return;
+    }
+    if (trimmedMessage.length > 1500) {
+      setSupportError('Description must be 1500 characters or fewer.');
+      return;
+    }
+
+    const pageUrl =
+      typeof window !== 'undefined' ? window.location.href.slice(0, 300) : undefined;
+
+    setSupportSubmitting(true);
+    setSupportError(null);
+    setSupportReceipt(null);
+    try {
+      const response = await api.submitSupportReport({
+        category: supportCategory,
+        subject: trimmedSubject,
+        message: trimmedMessage,
+        ...(pageUrl ? { pageUrl } : {}),
+      });
+      setSupportReceipt({ reportId: response.reportId, createdAt: response.createdAt });
+      setSupportSubject('');
+      setSupportMessage('');
+      setSupportCategory('bug');
+    } catch (error) {
+      if (isApiError(error) && error.status === 429) {
+        const waitSeconds = error.retryAfterSeconds;
+        const waitMinutes = waitSeconds ? Math.max(1, Math.ceil(waitSeconds / 60)) : null;
+        setSupportError(
+          waitMinutes
+            ? `You have sent several reports recently. Please try again in about ${waitMinutes} minute${
+                waitMinutes === 1 ? '' : 's'
+              }.`
+            : 'You have sent several reports recently. Please wait a bit before sending another one.',
+        );
+      } else {
+        setSupportError(errorMessage(error, 'Could not send your report. Please try again.'));
+      }
+    } finally {
+      setSupportSubmitting(false);
+    }
+  };
+
   const handleLogout = async () => {
     setLoggingOut(true);
     await signOut();
@@ -553,6 +631,8 @@ export function SettingsPanel() {
   }
 
   const emailMissing = !email.trim();
+  const supportAccountLabel =
+    user.email || (user.phone.startsWith('email:') ? user.name : user.phone);
   const installDescription = install.installed
     ? 'ParkPing is installed on this device. Open it from your home screen.'
     : inAppBrowserName
@@ -1159,6 +1239,134 @@ export function SettingsPanel() {
           >
             Log out
           </Button>
+        </CollapsibleSection>
+
+        <CollapsibleSection
+          id="settings-support-body"
+          icon={
+            <SectionIcon tone="sky">
+              <LifeBuoy className="h-4 w-4 sm:h-5 sm:w-5" aria-hidden="true" />
+            </SectionIcon>
+          }
+          title="Report a problem"
+          summary="Send feedback directly to the owner"
+          defaultOpen={false}
+        >
+          <p className="text-[11px] leading-5 text-ink-muted sm:text-xs">
+            Found a bug or something not working? Send a private report and we’ll look into it.
+          </p>
+
+          {supportReceipt ? (
+            <div className="mt-3 flex items-start gap-2.5 rounded-2xl border border-pine/15 bg-mint-50 px-3.5 py-3">
+              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-pine" aria-hidden="true" />
+              <div className="min-w-0 flex-1">
+                <p className="text-xs font-bold text-ink">Report received — thank you!</p>
+                <p className="mt-0.5 break-all text-[11px] leading-5 text-ink-muted">
+                  Ticket ID:{' '}
+                  <code className="font-mono font-semibold text-pine">
+                    {supportReceipt.reportId}
+                  </code>
+                </p>
+                <p className="mt-0.5 text-[11px] leading-5 text-ink-muted">
+                  We’ll review it from your account. Keep this ticket ID for reference.
+                </p>
+              </div>
+            </div>
+          ) : null}
+
+          <div className="mt-3 grid gap-3 sm:grid-cols-2">
+            <Field label="Category" htmlFor="support-category">
+              <SelectInput
+                id="support-category"
+                value={supportCategory}
+                onChange={(event) => {
+                  setSupportCategory(event.target.value as SupportCategory);
+                  if (supportError) setSupportError(null);
+                }}
+                disabled={supportSubmitting}
+              >
+                {SUPPORT_CATEGORY_OPTIONS.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </SelectInput>
+            </Field>
+            <Field label="Subject" htmlFor="support-subject">
+              <TextInput
+                id="support-subject"
+                value={supportSubject}
+                onChange={(event) => {
+                  setSupportSubject(event.target.value);
+                  if (supportError) setSupportError(null);
+                }}
+                placeholder="Short summary"
+                maxLength={100}
+                disabled={supportSubmitting}
+              />
+            </Field>
+          </div>
+
+          <Field
+            className="mt-3"
+            label={
+              <>
+                Description{' '}
+                <span className="font-medium text-ink-muted">
+                  ({supportMessage.length}/1500)
+                </span>
+              </>
+            }
+            htmlFor="support-message"
+            hint="Include what you were doing and what went wrong."
+          >
+            <TextArea
+              id="support-message"
+              value={supportMessage}
+              onChange={(event) => {
+                setSupportMessage(event.target.value);
+                if (supportError) setSupportError(null);
+              }}
+              placeholder="Tell us what happened…"
+              maxLength={1500}
+              rows={4}
+              disabled={supportSubmitting}
+              className="min-h-[108px] bg-white"
+            />
+          </Field>
+
+          <div className="mt-3 flex items-start gap-2 rounded-2xl border border-ink/10 bg-cream/70 px-3 py-2.5 text-[11px] leading-5 text-ink-muted">
+            <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-pine" aria-hidden="true" />
+            <p>
+              Sent from your account:{' '}
+              <span className="font-semibold text-ink">{supportAccountLabel}</span>. Your current
+              page URL and browser info are attached automatically.
+            </p>
+          </div>
+
+          {supportError ? (
+            <div
+              role="alert"
+              className="mt-3 rounded-2xl border border-coral/20 bg-coral-soft px-3.5 py-2.5 text-xs font-medium text-[#A83A24]"
+            >
+              {supportError}
+            </div>
+          ) : null}
+
+          <div className="mt-3 flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+            <p className="text-[11px] leading-5 text-ink-muted">
+              Only the ParkPing owner can see your report.
+            </p>
+            <Button
+              onClick={() => void handleSubmitSupportReport()}
+              loading={supportSubmitting}
+              disabled={supportSubmitting}
+              leftIcon={Send}
+              className="w-full sm:w-auto"
+            >
+              Send report
+            </Button>
+          </div>
         </CollapsibleSection>
 
         <section className="rounded-2xl border border-pine/15 bg-mint-50 p-3.5 sm:rounded-3xl sm:p-5">

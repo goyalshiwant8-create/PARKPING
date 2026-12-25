@@ -65,6 +65,27 @@ export interface VehicleRow {
   updated_at: string;
 }
 
+export type SupportReportCategory =
+  | 'bug'
+  | 'qr_issue'
+  | 'notifications'
+  | 'account'
+  | 'other';
+
+export interface SupportReportRow {
+  id: string;
+  user_id: string;
+  user_name: string;
+  user_email: string | null;
+  category: SupportReportCategory;
+  subject: string;
+  message: string;
+  page_url: string | null;
+  user_agent: string | null;
+  status: 'open' | 'resolved';
+  created_at: string;
+}
+
 export interface AlertRow {
   id: string;
   vehicle_id: string;
@@ -189,6 +210,23 @@ const SCHEMA_SQL = `
   );
 
   CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user_id ON push_subscriptions(user_id);
+
+  CREATE TABLE IF NOT EXISTS support_reports (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    user_name TEXT NOT NULL,
+    user_email TEXT,
+    category TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    message TEXT NOT NULL,
+    page_url TEXT,
+    user_agent TEXT,
+    status TEXT NOT NULL DEFAULT 'open',
+    created_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_support_reports_user_id ON support_reports(user_id);
+  CREATE INDEX IF NOT EXISTS idx_support_reports_created_at ON support_reports(created_at);
 `;
 
 /** Translates SQLite-style `?` placeholders to PostgreSQL `$1..$n`. */

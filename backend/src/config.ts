@@ -19,6 +19,8 @@ export interface AppConfig {
   smtpUser: string | null;
   smtpPass: string | null;
   smtpFrom: string;
+  supportEmail: string | null;
+  adminTelegramChatId: string | null;
   firebaseProjectId: string | null;
   firebaseClientEmail: string | null;
   firebasePrivateKey: string | null;
@@ -90,6 +92,8 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     smtpUser: process.env.SMTP_USER?.trim() || null,
     smtpPass: process.env.SMTP_PASS?.trim() || null,
     smtpFrom: process.env.SMTP_FROM?.trim() || 'ParkPing Alerts <alerts@parkping.local>',
+    supportEmail: process.env.SUPPORT_EMAIL?.trim() || null,
+    adminTelegramChatId: process.env.ADMIN_TELEGRAM_CHAT_ID?.trim() || null,
     firebaseProjectId: process.env.FIREBASE_PROJECT_ID?.trim() || null,
     firebaseClientEmail: process.env.FIREBASE_CLIENT_EMAIL?.trim() || null,
     firebasePrivateKey: process.env.FIREBASE_PRIVATE_KEY

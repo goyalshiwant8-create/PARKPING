@@ -11,6 +11,14 @@ export const ALERT_REASON_CODES = [
   'other',
 ] as const;
 
+export const SUPPORT_CATEGORIES = [
+  'bug',
+  'qr_issue',
+  'notifications',
+  'account',
+  'other',
+] as const;
+
 export const QUICK_REPLY_CODES = [
   'coming_2_min',
   'coming_5_min',
@@ -146,6 +154,29 @@ export const createScanAlertSchema = z.object({
     .max(80, 'Hint cannot exceed 80 characters')
     .optional()
     .transform((v) => (v && v.length > 0 ? v : undefined)),
+});
+
+export const submitSupportReportSchema = z.object({
+  category: z.enum(SUPPORT_CATEGORIES, {
+    errorMap: () => ({ message: 'Please choose a valid support category' }),
+  }),
+  subject: z
+    .string()
+    .trim()
+    .min(3, 'Subject must be at least 3 characters')
+    .max(100, 'Subject cannot exceed 100 characters'),
+  message: z
+    .string()
+    .trim()
+    .min(10, 'Message must be at least 10 characters')
+    .max(1500, 'Message cannot exceed 1500 characters'),
+  pageUrl: z
+    .string()
+    .trim()
+    .max(300, 'Page URL cannot exceed 300 characters')
+    .optional()
+    .or(z.literal(''))
+    .transform((v) => (v ? v : undefined)),
 });
 
 export const replyToAlertSchema = z
