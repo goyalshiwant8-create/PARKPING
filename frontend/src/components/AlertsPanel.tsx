@@ -153,15 +153,15 @@ export function AlertsPanel({ vehicles, onUnreadCountChange }: AlertsPanelProps)
   };
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-col gap-3 rounded-3xl border border-ink/10 bg-white p-4 shadow-card sm:flex-row sm:items-center sm:justify-between">
+    <div className="space-y-3 sm:space-y-5">
+      <div className="flex flex-col gap-2.5 rounded-2xl border border-ink/10 bg-white p-2.5 shadow-card sm:flex-row sm:items-center sm:justify-between sm:gap-3 sm:rounded-3xl sm:p-4">
         <div className="flex flex-wrap items-center gap-2">
           <div className="inline-flex rounded-full border border-ink/10 bg-cream p-1">
             <button
               type="button"
               onClick={() => setUnreadOnly(false)}
               className={cn(
-                'rounded-full px-3.5 py-1.5 text-xs font-bold transition',
+                'inline-flex min-h-[40px] items-center justify-center rounded-full px-3.5 py-1.5 text-xs font-bold transition sm:min-h-0',
                 !unreadOnly ? 'bg-pine text-cream shadow-sm' : 'text-ink-muted hover:text-ink',
               )}
             >
@@ -171,7 +171,7 @@ export function AlertsPanel({ vehicles, onUnreadCountChange }: AlertsPanelProps)
               type="button"
               onClick={() => setUnreadOnly(true)}
               className={cn(
-                'rounded-full px-3.5 py-1.5 text-xs font-bold transition',
+                'inline-flex min-h-[40px] items-center justify-center rounded-full px-3.5 py-1.5 text-xs font-bold transition sm:min-h-0',
                 unreadOnly ? 'bg-pine text-cream shadow-sm' : 'text-ink-muted hover:text-ink',
               )}
             >
@@ -184,7 +184,7 @@ export function AlertsPanel({ vehicles, onUnreadCountChange }: AlertsPanelProps)
               value={vehicleFilter}
               onChange={(event) => setVehicleFilter(event.target.value)}
               aria-label="Filter alerts by vehicle"
-              className="h-9 w-auto min-w-[150px] rounded-full py-0 pl-3.5 pr-8 text-xs font-semibold"
+              className="h-10 w-auto min-w-[150px] rounded-full py-0 pl-3.5 pr-8 text-xs font-semibold sm:h-9"
             >
               <option value="">All vehicles</option>
               {vehicles.map((vehicle) => (
@@ -196,7 +196,7 @@ export function AlertsPanel({ vehicles, onUnreadCountChange }: AlertsPanelProps)
           ) : null}
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center justify-between gap-3 sm:justify-end">
           <LiveDot label="Live inbox" />
           <span className="hidden text-[11px] font-medium text-ink-muted sm:inline">
             {lastUpdated ? `Updated ${timeAgo(lastUpdated.toISOString())}` : 'Updates every 10s'}
@@ -204,7 +204,7 @@ export function AlertsPanel({ vehicles, onUnreadCountChange }: AlertsPanelProps)
           <button
             type="button"
             onClick={handleRefresh}
-            className="rounded-full p-2 text-ink-muted transition hover:bg-ink/5 hover:text-ink"
+            className="flex h-10 w-10 items-center justify-center rounded-full text-ink-muted transition hover:bg-ink/5 hover:text-ink"
             aria-label="Refresh alerts"
           >
             <RefreshCw className={cn('h-4 w-4', refreshing && 'animate-spin')} aria-hidden="true" />
@@ -212,38 +212,41 @@ export function AlertsPanel({ vehicles, onUnreadCountChange }: AlertsPanelProps)
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-2 px-1">
-        <p className="text-xs font-semibold text-ink-muted">
+      <div className="flex flex-wrap items-center justify-between gap-1.5 px-0.5 sm:gap-2 sm:px-1">
+        <p className="text-[11px] font-semibold text-ink-muted sm:text-xs">
           {alerts.length} {alerts.length === 1 ? 'alert' : 'alerts'}
           {waitingCount > 0 ? ` · ${waitingCount} waiting on you` : ''}
         </p>
-        <p className="flex items-center gap-1.5 text-[11px] font-medium text-ink-muted">
+        <p className="flex items-center gap-1.5 text-[10px] font-medium text-ink-muted sm:text-[11px]">
           <ShieldCheck className="h-3.5 w-3.5 text-pine" aria-hidden="true" />
           Scanner identities stay private
         </p>
       </div>
 
       {error ? (
-        <div className="flex flex-col gap-3 rounded-2xl border border-coral/20 bg-coral-soft p-4 sm:flex-row sm:items-center sm:justify-between">
-          <p className="text-sm font-medium text-[#A83A24]">{error}</p>
-          <Button variant="secondary" size="sm" onClick={handleRefresh}>
+        <div className="flex flex-col gap-2.5 rounded-2xl border border-coral/20 bg-coral-soft p-3 sm:flex-row sm:items-center sm:justify-between sm:p-4">
+          <p className="text-xs font-medium text-[#A83A24] sm:text-sm">{error}</p>
+          <Button variant="secondary" size="sm" onClick={handleRefresh} className="h-10 sm:h-9">
             Try again
           </Button>
         </div>
       ) : null}
 
       {loading ? (
-        <div className="space-y-3">
+        <div className="space-y-2.5 sm:space-y-3">
           {[0, 1, 2].map((index) => (
-            <div key={index} className="rounded-3xl border border-ink/10 bg-white p-5">
-              <div className="flex items-center gap-3">
-                <div className="skeleton h-11 w-11 rounded-2xl" />
+            <div
+              key={index}
+              className="rounded-2xl border border-ink/10 bg-white p-3.5 sm:rounded-3xl sm:p-5"
+            >
+              <div className="flex items-center gap-2.5 sm:gap-3">
+                <div className="skeleton h-9 w-9 rounded-xl sm:h-11 sm:w-11 sm:rounded-2xl" />
                 <div className="flex-1 space-y-2">
                   <div className="skeleton h-3.5 w-1/3" />
                   <div className="skeleton h-3 w-1/4" />
                 </div>
               </div>
-              <div className="mt-4 space-y-2">
+              <div className="mt-3 space-y-2 sm:mt-4">
                 <div className="skeleton h-3 w-full" />
                 <div className="skeleton h-3 w-2/3" />
               </div>
@@ -261,7 +264,7 @@ export function AlertsPanel({ vehicles, onUnreadCountChange }: AlertsPanelProps)
           }
         />
       ) : (
-        <div className="space-y-3">
+        <div className="space-y-2.5 sm:space-y-3">
           {alerts.map((alert) => {
             const meta = REASON_META[alert.reasonCode];
             const Icon = reasonIcon(alert.reasonCode);
@@ -274,18 +277,18 @@ export function AlertsPanel({ vehicles, onUnreadCountChange }: AlertsPanelProps)
               <article
                 key={alert.id}
                 className={cn(
-                  'overflow-hidden rounded-3xl border bg-white shadow-card transition',
+                  'overflow-hidden rounded-2xl border bg-white shadow-card transition sm:rounded-3xl',
                   alert.status === 'sent' ? 'border-amber/40' : 'border-ink/10',
                 )}
               >
-                <div className="flex flex-col gap-4 p-5 sm:flex-row sm:items-start">
+                <div className="flex flex-col gap-2.5 p-3 sm:flex-row sm:items-start sm:gap-4 sm:p-5">
                   <div
                     className={cn(
-                      'flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl',
+                      'flex h-9 w-9 shrink-0 items-center justify-center rounded-xl sm:h-11 sm:w-11 sm:rounded-2xl',
                       meta.urgent ? 'bg-coral-soft text-coral' : 'bg-mint-100 text-pine',
                     )}
                   >
-                    <Icon className="h-5 w-5" aria-hidden="true" />
+                    <Icon className="h-4 w-4 sm:h-5 sm:w-5" aria-hidden="true" />
                   </div>
 
                   <div className="min-w-0 flex-1">
@@ -294,7 +297,7 @@ export function AlertsPanel({ vehicles, onUnreadCountChange }: AlertsPanelProps)
                       {meta.urgent ? <Badge tone="danger">Urgent</Badge> : null}
                       <Badge tone={status.tone}>{status.label}</Badge>
                       <span
-                        className="ml-auto flex items-center gap-1 text-[11px] font-medium text-ink-muted"
+                        className="ml-auto flex items-center gap-1 text-[10px] font-medium text-ink-muted sm:text-[11px]"
                         title={formatDateTime(alert.createdAt)}
                       >
                         <Clock3 className="h-3 w-3" aria-hidden="true" />
@@ -302,7 +305,7 @@ export function AlertsPanel({ vehicles, onUnreadCountChange }: AlertsPanelProps)
                       </span>
                     </div>
 
-                    <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5 sm:mt-1.5 sm:gap-2">
                       <span className="text-xs font-semibold text-ink-soft">{alert.vehicleLabel}</span>
                       <Plate value={alert.maskedPlate} size="sm" muted />
                       <span className="font-mono text-[10px] font-semibold text-pine">
@@ -311,19 +314,19 @@ export function AlertsPanel({ vehicles, onUnreadCountChange }: AlertsPanelProps)
                     </div>
 
                     {alert.message ? (
-                      <blockquote className="mt-3 rounded-2xl border-l-[3px] border-pine/40 bg-cream px-3.5 py-2.5 text-sm leading-6 text-ink-soft">
+                      <blockquote className="mt-2 rounded-xl border-l-[3px] border-pine/40 bg-cream px-3 py-2 text-xs leading-5 text-ink-soft sm:mt-3 sm:rounded-2xl sm:px-3.5 sm:py-2.5 sm:text-sm sm:leading-6">
                         “{alert.message}”
                       </blockquote>
                     ) : null}
 
                     {alert.scannerHint ? (
-                      <p className="mt-2 flex items-center gap-1.5 text-[11px] text-ink-muted">
+                      <p className="mt-1.5 flex items-center gap-1.5 text-[11px] text-ink-muted sm:mt-2">
                         <MessageSquare className="h-3 w-3" aria-hidden="true" />
                         {alert.scannerHint}
                       </p>
                     ) : null}
 
-                    <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5 sm:mt-3">
                       <span className="text-[10px] font-bold uppercase tracking-[0.14em] text-ink-muted">
                         Delivered
                       </span>
@@ -339,13 +342,13 @@ export function AlertsPanel({ vehicles, onUnreadCountChange }: AlertsPanelProps)
                     </div>
 
                     {replyText && alert.status === 'replied' ? (
-                      <div className="mt-4 flex items-start gap-2.5 rounded-2xl bg-mint-100 px-3.5 py-3">
+                      <div className="mt-2.5 flex items-start gap-2.5 rounded-2xl bg-mint-100 px-3 py-2.5 sm:mt-4 sm:px-3.5 sm:py-3">
                         <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-pine" aria-hidden="true" />
                         <div className="min-w-0">
                           <p className="text-[10px] font-bold uppercase tracking-[0.14em] text-pine">
                             Your reply
                           </p>
-                          <p className="mt-0.5 text-sm font-medium leading-6 text-ink">
+                          <p className="mt-0.5 text-xs font-medium leading-5 text-ink sm:text-sm sm:leading-6">
                             {replyText}
                           </p>
                           {alert.repliedAt ? (
@@ -356,19 +359,19 @@ export function AlertsPanel({ vehicles, onUnreadCountChange }: AlertsPanelProps)
                         </div>
                       </div>
                     ) : (
-                      <div className="mt-4 rounded-2xl border border-ink/10 bg-cream p-3">
+                      <div className="mt-2.5 rounded-2xl border border-ink/10 bg-cream p-2.5 sm:mt-4 sm:p-3">
                         <p className="flex items-center gap-1.5 text-[11px] font-bold text-ink">
                           <BellRing className="h-3.5 w-3.5 text-pine" aria-hidden="true" />
                           Reply in one tap
                         </p>
-                        <div className="mt-2.5 flex flex-wrap gap-1.5">
+                        <div className="mt-2 flex flex-wrap gap-1.5 sm:mt-2.5">
                           {QUICK_REPLIES.map((reply) => (
                             <button
                               key={reply.code}
                               type="button"
                               disabled={busy}
                               onClick={() => handleReply(alert, reply.code)}
-                              className="rounded-full border border-pine/20 bg-white px-3 py-1.5 text-[11px] font-bold text-pine transition hover:border-pine/40 hover:bg-mint-50 disabled:opacity-50"
+                              className="inline-flex min-h-[40px] items-center justify-center rounded-full border border-pine/20 bg-white px-3 py-1.5 text-[11px] font-bold text-pine transition hover:border-pine/40 hover:bg-mint-50 disabled:opacity-50 sm:min-h-0"
                             >
                               {reply.label}
                             </button>
@@ -382,7 +385,7 @@ export function AlertsPanel({ vehicles, onUnreadCountChange }: AlertsPanelProps)
                               setReplyError(null);
                             }}
                             className={cn(
-                              'rounded-full border px-3 py-1.5 text-[11px] font-bold transition disabled:opacity-50',
+                              'inline-flex min-h-[40px] items-center justify-center rounded-full border px-3 py-1.5 text-[11px] font-bold transition disabled:opacity-50 sm:min-h-0',
                               isCustom
                                 ? 'border-ink/20 bg-ink text-cream'
                                 : 'border-ink/15 bg-white text-ink-muted hover:border-ink/30 hover:text-ink',
@@ -413,6 +416,7 @@ export function AlertsPanel({ vehicles, onUnreadCountChange }: AlertsPanelProps)
                                 size="sm"
                                 leftIcon={Send}
                                 loading={busy}
+                                className="h-10 sm:h-9"
                                 onClick={() => void handleReply(alert, 'custom', customText)}
                               >
                                 Send
@@ -420,6 +424,7 @@ export function AlertsPanel({ vehicles, onUnreadCountChange }: AlertsPanelProps)
                               <Button
                                 size="sm"
                                 variant="ghost"
+                                className="h-10 w-10 px-0 sm:h-9 sm:w-9"
                                 onClick={() => setCustomFor(null)}
                                 aria-label="Cancel custom reply"
                               >

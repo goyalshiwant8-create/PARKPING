@@ -94,7 +94,7 @@ export default function LandingPage() {
             </div>
           </div>
 
-          <div className="relative mx-auto w-full max-w-[330px] animate-fade-in">
+          <div className="relative mx-auto w-full max-w-[330px] animate-fade-in sm:pb-14">
             <div
               className="pointer-events-none absolute -inset-6 rounded-full bg-lime/25 blur-3xl"
               aria-hidden="true"
@@ -106,7 +106,7 @@ export default function LandingPage() {
                 maskedPlate="DL •••• 34"
               />
             </div>
-            <div className="absolute -bottom-3 -left-4 hidden items-center gap-2 rounded-2xl border border-ink/10 bg-white/95 px-3 py-2 shadow-lift backdrop-blur sm:flex">
+            <div className="absolute bottom-0 left-1/2 hidden -translate-x-1/2 items-center gap-2 rounded-2xl border border-ink/10 bg-white/95 px-3 py-2 shadow-lift backdrop-blur sm:flex">
               <span className="flex h-6 w-6 items-center justify-center rounded-full bg-mint-100 text-pine">
                 <Lock className="h-3 w-3" aria-hidden="true" />
               </span>

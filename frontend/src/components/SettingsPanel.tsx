@@ -1,21 +1,27 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Bell,
   BellRing,
   CheckCircle2,
+  ChevronDown,
   Copy,
+  Download,
   ExternalLink,
   Key,
   Link2,
   LogOut,
   Mail,
   MessageCircle,
+  RotateCw,
   Send,
+  Share,
   ShieldCheck,
+  SlidersHorizontal,
   Smartphone,
   Unlink,
   User,
+  type LucideIcon,
 } from 'lucide-react';
 import type { PushPublicKeyResponse, TelegramLinkCodeResponse } from '../lib/types';
 import type { UpdatePreferencesInput } from '../lib/api';
@@ -24,13 +30,17 @@ import { copyText, formatDate, formatDateTime } from '../lib/format';
 import {
   disablePushAlerts,
   enablePushAlerts,
+  getInAppBrowserName,
+  getNotificationPermission,
   isPushEnabledForUser,
   isPushSupported,
   needsIOSInstall,
   rememberPushOwner,
 } from '../lib/push';
+import { useInstallPrompt } from '../hooks/useInstallPrompt';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
+import { cn } from '../lib/cn';
 import {
   Badge,
   Button,
@@ -40,10 +50,180 @@ import {
   Toggle,
 } from './ui';
 
+type PushPermissionState = NotificationPermission | 'unsupported';
+
+interface CollapsibleSectionProps {
+  id: string;
+  icon: ReactNode;
+  title: string;
+  badge?: ReactNode;
+  summary?: string;
+  defaultOpen?: boolean;
+  children: ReactNode;
+}
+
+/**
+ * Settings card that collapses on mobile so the key headers (Profile,
+ * Phone push alerts, Telegram) all fit on one screen. Always open on desktop.
+ */
+function CollapsibleSection({
+  id,
+  icon,
+  title,
+  badge,
+  summary,
+  defaultOpen = false,
+  children,
+}: CollapsibleSectionProps) {
+  const [open, setOpen] = useState(defaultOpen);
+  const [isDesktop, setIsDesktop] = useState(
+    () => typeof window !== 'undefined' && window.matchMedia('(min-width: 1024px)').matches,
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const query = window.matchMedia('(min-width: 1024px)');
+    const onChange = () => setIsDesktop(query.matches);
+    query.addEventListener?.('change', onChange);
+    return () => query.removeEventListener?.('change', onChange);
+  }, []);
+
+  const expanded = isDesktop || open;
+
+  return (
+    <section className="rounded-2xl border border-ink/10 bg-white p-3.5 shadow-card sm:rounded-3xl sm:p-5 lg:p-6">
+      <button
+        type="button"
+        aria-expanded={expanded}
+        aria-controls={id}
+        onClick={() => {
+          if (isDesktop) return;
+          setOpen((value) => !value);
+        }}
+        className="flex min-h-[44px] w-full items-center gap-2.5 text-left sm:gap-3"
+      >
+        {icon}
+        <span className="min-w-0 flex-1">
+          <span className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+            <span className="font-display text-[15px] font-bold leading-tight text-ink sm:text-lg">
+              {title}
+            </span>
+            {badge}
+          </span>
+          {summary ? (
+            <span className="mt-0.5 block truncate text-[11px] font-medium text-ink-muted lg:hidden">
+              {summary}
+            </span>
+          ) : null}
+        </span>
+        <ChevronDown
+          className={cn(
+            'h-4 w-4 shrink-0 text-ink-muted transition-transform lg:hidden',
+            expanded && 'rotate-180',
+          )}
+          aria-hidden="true"
+        />
+      </button>
+      <div id={id} className={cn('mt-3 sm:mt-4 lg:mt-5', expanded ? 'block' : 'hidden')}>
+        {children}
+      </div>
+    </section>
+  );
+}
+
+function SectionIcon({
+  tone,
+  children,
+}: {
+  tone: 'mint' | 'lime' | 'sky' | 'cream';
+  children: ReactNode;
+}) {
+  const tones = {
+    mint: 'bg-mint-100 text-pine',
+    lime: 'bg-lime/40 text-pine',
+    sky: 'bg-sky-soft text-[#245E76]',
+    cream: 'bg-cream text-ink-muted',
+  } as const;
+  return (
+    <span
+      className={cn(
+        'flex h-8 w-8 shrink-0 items-center justify-center rounded-xl sm:h-10 sm:w-10 sm:rounded-2xl',
+        tones[tone],
+      )}
+    >
+      {children}
+    </span>
+  );
+}
+
+function GuideBox({
+  title,
+  tone = 'amber',
+  children,
+}: {
+  title: string;
+  tone?: 'amber' | 'coral' | 'mint';
+  children: ReactNode;
+}) {
+  const tones = {
+    amber: 'border-amber/25 bg-amber-soft/50',
+    coral: 'border-coral/20 bg-coral-soft/50',
+    mint: 'border-pine/15 bg-mint-50',
+  } as const;
+  return (
+    <div className={cn('mt-3 rounded-2xl border p-2.5 sm:p-3', tones[tone])}>
+      <p className="text-xs font-bold text-ink">{title}</p>
+      <ol className="mt-2 space-y-1.5">{children}</ol>
+    </div>
+  );
+}
+
+function GuideStep({
+  step,
+  icon: Icon,
+  children,
+}: {
+  step: number;
+  icon: LucideIcon;
+  children: ReactNode;
+}) {
+  return (
+    <li className="flex items-start gap-2 rounded-xl bg-white/85 px-2.5 py-2 text-[11px] leading-[1.45] text-ink-soft">
+      <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-pine text-[10px] font-bold text-cream">
+        {step}
+      </span>
+      <Icon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-pine/80" aria-hidden="true" />
+      <span className="min-w-0 flex-1">{children}</span>
+    </li>
+  );
+}
+
+function ToggleHint({
+  tone = 'muted',
+  children,
+}: {
+  tone?: 'muted' | 'warn' | 'ok';
+  children: ReactNode;
+}) {
+  return (
+    <span
+      className={cn(
+        'mt-1 flex w-fit items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold leading-4',
+        tone === 'warn' && 'bg-amber-soft text-[#8A5B0A]',
+        tone === 'ok' && 'bg-mint-100 text-pine',
+        tone === 'muted' && 'bg-white text-ink-muted ring-1 ring-ink/10',
+      )}
+    >
+      {children}
+    </span>
+  );
+}
+
 export function SettingsPanel() {
   const { user, updateUser, signOut, refreshUser } = useAuth();
   const { toast } = useToast();
   const navigate = useNavigate();
+  const install = useInstallPrompt();
 
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
@@ -62,7 +242,13 @@ export function SettingsPanel() {
   const [pushEnabled, setPushEnabled] = useState(false);
   const [pushBusy, setPushBusy] = useState<'enabling' | 'disabling' | 'testing' | null>(null);
   const [pushError, setPushError] = useState<string | null>(null);
+  const [pushPermission, setPushPermission] = useState<PushPermissionState>(() =>
+    getNotificationPermission(),
+  );
   const userId = user?.id;
+
+  const inAppBrowserName = useMemo(() => getInAppBrowserName(), []);
+  const iosInstallNeeded = needsIOSInstall();
 
   const [linkCode, setLinkCode] = useState<TelegramLinkCodeResponse | null>(null);
   const [linking, setLinking] = useState(false);
@@ -94,6 +280,7 @@ export function SettingsPanel() {
     let cancelled = false;
     const supported = isPushSupported();
     setPushSupported(supported);
+    setPushPermission(getNotificationPermission());
 
     void api
       .getPushPublicKey()
@@ -121,6 +308,23 @@ export function SettingsPanel() {
     };
   }, [userId]);
 
+  // Returning from browser site settings or the home-screen app should refresh
+  // permission + subscription state without a manual reload.
+  useEffect(() => {
+    if (!userId || !isPushSupported()) return;
+    const sync = () => {
+      setPushPermission(getNotificationPermission());
+      if (document.hidden) return;
+      void isPushEnabledForUser(userId).then(setPushEnabled);
+    };
+    window.addEventListener('focus', sync);
+    document.addEventListener('visibilitychange', sync);
+    return () => {
+      window.removeEventListener('focus', sync);
+      document.removeEventListener('visibilitychange', sync);
+    };
+  }, [userId]);
+
   const [logoutOpen, setLogoutOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
 
@@ -134,8 +338,6 @@ export function SettingsPanel() {
     setNotifyPush(user.notifyPush);
     setNotifyInApp(user.notifyInApp);
   }, [user]);
-
-  const isIOSInstallNoteVisible = needsIOSInstall();
 
   const handleSave = async () => {
     if (!name.trim() || name.trim().length < 2) {
@@ -200,6 +402,19 @@ export function SettingsPanel() {
     toast(copied ? 'Link code copied.' : 'Could not copy the code.', copied ? 'success' : 'error');
   };
 
+  const handleCopyLink = async () => {
+    const copied = await copyText(window.location.href);
+    toast(
+      copied ? 'Link copied. Paste it in Chrome to continue.' : 'Could not copy the link.',
+      copied ? 'success' : 'error',
+    );
+  };
+
+  const handleInstallApp = async () => {
+    const accepted = await install.promptInstall();
+    if (accepted) toast('ParkPing installed! Open it from your home screen.', 'success');
+  };
+
   const handleSaveManualChatId = async () => {
     const trimmed = telegramChatId.trim();
     if (!/^-?\d{4,20}$/.test(trimmed)) {
@@ -251,6 +466,7 @@ export function SettingsPanel() {
       await enablePushAlerts();
       rememberPushOwner(user.id);
       setPushEnabled(true);
+      setPushPermission(getNotificationPermission());
       if (!user.notifyPush) {
         try {
           const response = await api.updatePreferences({ notifyPush: true });
@@ -262,6 +478,7 @@ export function SettingsPanel() {
       }
       toast('Phone push alerts enabled on this device!', 'success');
     } catch (error) {
+      setPushPermission(getNotificationPermission());
       setPushError(errorMessage(error, 'Could not enable push alerts on this device.'));
     } finally {
       setPushBusy(null);
@@ -274,6 +491,7 @@ export function SettingsPanel() {
     try {
       await disablePushAlerts();
       setPushEnabled(false);
+      setPushPermission(getNotificationPermission());
       toast('Push alerts disabled on this device.', 'success');
     } catch (error) {
       setPushError(errorMessage(error, 'Could not disable push alerts on this device.'));
@@ -334,23 +552,48 @@ export function SettingsPanel() {
     );
   }
 
-  return (
-    <div className="grid gap-5 lg:grid-cols-[minmax(0,1.2fr)_minmax(300px,0.8fr)]">
-      <div className="space-y-5">
-        <section className="rounded-3xl border border-ink/10 bg-white p-5 shadow-card sm:p-6">
-          <div className="flex items-start justify-between gap-3">
-            <div>
-              <h2 className="font-display text-lg font-bold text-ink">Profile & notifications</h2>
-              <p className="mt-1 text-xs leading-5 text-ink-muted">
-                These details stay private. They are never shown on your QR or scan page.
-              </p>
-            </div>
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-mint-100 text-pine">
-              <Bell className="h-5 w-5" aria-hidden="true" />
-            </div>
-          </div>
+  const emailMissing = !email.trim();
+  const installDescription = install.installed
+    ? 'ParkPing is installed on this device. Open it from your home screen.'
+    : inAppBrowserName
+      ? 'Open this page in Chrome or Edge to install the app and enable lock-screen alerts.'
+      : iosInstallNeeded
+        ? 'On iPhone/iPad, tap Share → Add to Home Screen to install.'
+        : install.canInstall
+          ? 'Add ParkPing to your home screen for one-tap lock-screen alerts.'
+          : 'Use your browser menu (⋮ → Install app / Add to Home screen) to install.';
 
-          <div className="mt-5 grid gap-4 sm:grid-cols-2">
+  const showEnablePushAction =
+    !pushEnabled &&
+    pushSupported &&
+    !inAppBrowserName &&
+    !iosInstallNeeded &&
+    pushPermission !== 'denied';
+
+  return (
+    <div className="grid gap-3 sm:gap-5 lg:grid-cols-[minmax(0,1.2fr)_minmax(300px,0.8fr)]">
+      <div className="space-y-3 sm:space-y-5">
+        <CollapsibleSection
+          id="settings-profile-body"
+          icon={
+            <SectionIcon tone="mint">
+              <Bell className="h-4 w-4 sm:h-5 sm:w-5" aria-hidden="true" />
+            </SectionIcon>
+          }
+          title="Profile & notifications"
+          summary={
+            [
+              user.telegramLinked ? 'Telegram linked' : 'Telegram not linked',
+              pushEnabled ? 'Push on' : 'Push off',
+            ].join(' · ')
+          }
+          defaultOpen={false}
+        >
+          <p className="text-[11px] leading-5 text-ink-muted sm:text-xs">
+            These details stay private. They are never shown on your QR or scan page.
+          </p>
+
+          <div className="mt-3 grid gap-3 sm:mt-5 sm:grid-cols-2 sm:gap-4">
             <Field label="Your name" htmlFor="settings-name">
               <TextInput
                 id="settings-name"
@@ -377,7 +620,7 @@ export function SettingsPanel() {
             </Field>
           </div>
 
-          <div className="mt-5 space-y-4 rounded-2xl border border-ink/10 bg-cream p-4">
+          <div className="mt-3 space-y-3 rounded-2xl border border-ink/10 bg-cream p-3 sm:mt-5 sm:space-y-4 sm:p-4">
             <p className="text-[11px] font-bold uppercase tracking-[0.16em] text-ink-muted">
               Alert channels
             </p>
@@ -393,9 +636,20 @@ export function SettingsPanel() {
               onChange={setNotifyTelegram}
               label="Telegram alerts"
               description={
-                user.telegramLinked
-                  ? 'Your Telegram is linked. Quick replies can be sent straight from the notification.'
-                  : 'Link Telegram below first. You can still turn this on and link afterwards.'
+                <>
+                  {user.telegramLinked
+                    ? notifyTelegram
+                      ? 'Linked and active. Quick replies can be sent straight from the notification.'
+                      : 'Telegram is linked. Turn this on to receive alerts there.'
+                    : 'Link Telegram below first to receive alerts there.'}
+                  {!user.telegramLinked ? (
+                    <ToggleHint tone={notifyTelegram ? 'warn' : 'muted'}>
+                      {notifyTelegram
+                        ? 'Not linked yet — link below to activate'
+                        : 'Not linked yet'}
+                    </ToggleHint>
+                  ) : null}
+                </>
               }
             />
             <div className="h-px bg-ink/[0.07]" />
@@ -404,9 +658,14 @@ export function SettingsPanel() {
               onChange={setNotifyEmail}
               label="Email alerts"
               description={
-                email.trim()
-                  ? 'We will email you when someone scans your QR.'
-                  : 'Add an email above to receive email alerts.'
+                <>
+                  {emailMissing
+                    ? 'Add an email above to receive email alerts.'
+                    : 'We will email you when someone scans your QR.'}
+                  {notifyEmail && emailMissing ? (
+                    <ToggleHint tone="warn">Email address missing</ToggleHint>
+                  ) : null}
+                </>
               }
             />
             <div className="h-px bg-ink/[0.07]" />
@@ -414,264 +673,423 @@ export function SettingsPanel() {
               checked={notifyPush}
               onChange={setNotifyPush}
               label="Phone push alerts (free)"
-              description="Lock-screen alerts on this device, even when ParkPing is closed. Enable push below."
+              description={
+                <>
+                  {pushEnabled
+                    ? 'On for this device. Lock-screen alerts arrive even when ParkPing is closed.'
+                    : 'Off on this device. Use Phone push alerts below to enable it.'}
+                  {!pushEnabled ? (
+                    <ToggleHint tone={notifyPush ? 'warn' : 'muted'}>
+                      {notifyPush ? 'Not enabled on this device yet' : 'Not enabled on this device'}
+                    </ToggleHint>
+                  ) : null}
+                </>
+              }
             />
           </div>
 
           {formError ? (
-            <div className="mt-4 rounded-2xl border border-coral/20 bg-coral-soft px-4 py-3 text-sm font-medium text-[#A83A24]">
+            <div className="mt-3 rounded-2xl border border-coral/20 bg-coral-soft px-3.5 py-2.5 text-xs font-medium text-[#A83A24] sm:mt-4 sm:px-4 sm:py-3 sm:text-sm">
               {formError}
             </div>
           ) : null}
 
-          <div className="mt-5 flex items-center justify-between gap-3">
+          <div className="mt-3 flex flex-col-reverse gap-2.5 sm:mt-5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
             <p className="flex items-center gap-1.5 text-[11px] font-medium text-ink-muted">
               <ShieldCheck className="h-3.5 w-3.5 text-pine" aria-hidden="true" />
               Private contact details
             </p>
-            <Button onClick={handleSave} loading={saving}>
+            <Button
+              onClick={handleSave}
+              loading={saving}
+              className="w-full sm:w-auto"
+            >
               Save preferences
             </Button>
           </div>
-        </section>
+        </CollapsibleSection>
 
-        <section className="rounded-3xl border border-ink/10 bg-white p-5 shadow-card sm:p-6">
-          <div className="flex items-start gap-3">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-lime/40 text-pine">
-              <BellRing className="h-5 w-5" aria-hidden="true" />
-            </div>
-            <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="font-display text-lg font-bold text-ink">
-                  Phone push alerts (Free)
-                </h2>
-                {pushEnabled ? (
-                  <Badge tone="success" dot>
-                    Enabled
-                  </Badge>
-                ) : (
-                  <Badge tone="neutral">Not enabled</Badge>
-                )}
-              </div>
-              <p className="mt-1 text-xs leading-5 text-ink-muted">
-                100% free forever lock-screen alerts, even when the browser is closed. Install
-                ParkPing as an app straight from your browser — no app store needed.
-              </p>
+        <CollapsibleSection
+          id="settings-push-body"
+          icon={
+            <SectionIcon tone="lime">
+              <BellRing className="h-4 w-4 sm:h-5 sm:w-5" aria-hidden="true" />
+            </SectionIcon>
+          }
+          title="Phone push alerts (Free)"
+          badge={
+            pushEnabled ? (
+              <Badge tone="success" dot>
+                Enabled
+              </Badge>
+            ) : (
+              <Badge tone="neutral">Not enabled</Badge>
+            )
+          }
+          summary={
+            inAppBrowserName
+              ? `Open in Chrome from ${inAppBrowserName}`
+              : iosInstallNeeded
+                ? 'Add to Home Screen on iPhone first'
+                : pushPermission === 'denied'
+                  ? 'Notifications blocked — 3-step fix'
+                  : pushEnabled
+                    ? 'Enabled on this device'
+                    : '100% free lock-screen alerts'
+          }
+          defaultOpen
+        >
+          <p className="text-[11px] leading-5 text-ink-muted sm:text-xs">
+            100% free forever lock-screen alerts, even when the browser is closed. Install
+            ParkPing as an app straight from your browser — no app store needed.
+          </p>
 
-              {isIOSInstallNoteVisible ? (
-                <div className="mt-4 rounded-2xl border border-amber/25 bg-amber-soft/70 px-3.5 py-3 text-[11px] leading-5 text-[#8A5B0A]">
-                  On iPhone, tap <strong>Share → Add to Home Screen</strong> first to enable push
-                  notifications.
-                </div>
-              ) : null}
-
-              {!pushSupported ? (
-                <p className="mt-3 text-xs leading-5 text-ink-muted">
-                  This browser does not support Web Push. Try Chrome, Edge, or Firefox — or install
-                  ParkPing on your phone from your browser menu.
-                </p>
-              ) : null}
-
-              {pushSupported && pushConfig && !pushConfig.configured ? (
-                <div className="mt-4 rounded-2xl border border-ink/10 bg-cream/70 px-3.5 py-3 text-[11px] leading-5 text-ink-muted">
-                  Push alerts are not configured on the server yet. Add{' '}
-                  <code className="font-mono">VAPID_PUBLIC_KEY</code> and{' '}
-                  <code className="font-mono">VAPID_PRIVATE_KEY</code> to{' '}
-                  <code className="font-mono">backend/.env</code> (run{' '}
-                  <code className="font-mono">npx web-push generate-vapid-keys</code> once), then
-                  restart the backend.
-                </div>
-              ) : null}
-
-              {pushConfigError ? (
-                <p className="mt-3 text-xs font-medium text-coral">
-                  Could not check whether push alerts are configured on the server.
-                </p>
-              ) : null}
-
-              {pushError ? (
-                <p className="mt-3 text-xs font-medium text-coral">{pushError}</p>
-              ) : null}
-
-              <div className="mt-4 flex flex-wrap items-center gap-2">
-                {pushEnabled ? (
-                  <>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      leftIcon={Send}
-                      loading={pushBusy === 'testing'}
-                      disabled={pushBusy !== null || !pushConfig?.configured}
-                      onClick={handleTestPush}
-                    >
-                      Send test alert
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      leftIcon={Unlink}
-                      loading={pushBusy === 'disabling'}
-                      disabled={pushBusy !== null}
-                      className="text-coral hover:bg-coral-soft"
-                      onClick={handleDisablePush}
-                    >
-                      Disable on this device
-                    </Button>
-                  </>
-                ) : (
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    leftIcon={BellRing}
-                    loading={pushBusy === 'enabling'}
-                    disabled={
-                      pushBusy !== null ||
-                      !pushSupported ||
-                      isIOSInstallNoteVisible ||
-                      !pushConfig?.configured
-                    }
-                    onClick={handleEnablePush}
-                  >
-                    Enable push alerts
-                  </Button>
-                )}
-                <span className="text-[11px] text-ink-muted">
-                  {pushEnabled
-                    ? 'Alerts arrive on this device even when the browser is closed.'
-                    : 'Free forever. No paid push service required.'}
+          {inAppBrowserName ? (
+            <div className="mt-3 rounded-2xl border border-amber/25 bg-amber-soft/60 p-3">
+              <div className="flex items-start gap-2.5">
+                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-white/75 text-[#8A5B0A]">
+                  <Smartphone className="h-4 w-4" aria-hidden="true" />
                 </span>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <section className="rounded-3xl border border-ink/10 bg-white p-5 shadow-card sm:p-6">
-          <div className="flex items-start gap-3">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-sky-soft text-[#245E76]">
-              <Send className="h-5 w-5" aria-hidden="true" />
-            </div>
-            <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="font-display text-lg font-bold text-ink">Telegram quick replies</h2>
-                {user.telegramLinked ? (
-                  <Badge tone="success" dot>
-                    Linked
-                  </Badge>
-                ) : (
-                  <Badge tone="neutral">Not linked</Badge>
-                )}
-              </div>
-              <p className="mt-1 text-xs leading-5 text-ink-muted">
-                Get a private Telegram message when your car is pinged. Reply to the scanner in one
-                tap without sharing your phone number.
-              </p>
-
-              {linkCode ? (
-                <div className="mt-4 rounded-2xl border border-pine/15 bg-mint-50 p-4">
-                  <p className="text-[11px] font-bold uppercase tracking-[0.16em] text-pine">
-                    Your link code
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs font-bold text-[#6F4707]">
+                    You’re in {inAppBrowserName}
                   </p>
-                  <div className="mt-2 flex flex-wrap items-center gap-2">
-                    <span className="rounded-xl border border-pine/20 bg-white px-4 py-2 font-mono text-lg font-bold tracking-[0.16em] text-ink">
-                      {linkCode.linkCode}
-                    </span>
-                    <Button variant="secondary" size="sm" leftIcon={Copy} onClick={handleCopyCode}>
-                      Copy
-                    </Button>
-                    {linkCode.deepLinkUrl ? (
-                      <a
-                        href={linkCode.deepLinkUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex h-9 items-center gap-2 rounded-full bg-pine px-3.5 text-xs font-semibold text-cream transition hover:bg-pine-dark"
-                      >
-                        Open Telegram
-                        <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-                      </a>
-                    ) : null}
-                  </div>
-                  <p className="mt-2 text-[11px] leading-5 text-ink-muted">
-                    {linkCode.botUsername
-                      ? `Send this code to @${linkCode.botUsername.replace(/^@/, '')}. `
-                      : 'Send this code to the ParkPing Telegram bot. '}
-                    Expires {formatDateTime(linkCode.expiresAt)}.
+                  <p className="mt-1 text-[11px] leading-5 text-[#7A5009]">
+                    Tap <strong>⋮ → Open in Chrome</strong> (or <strong>Install app</strong>) to
+                    enable lock-screen alerts.
                   </p>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    leftIcon={Copy}
+                    className="mt-2.5 h-10 sm:h-9"
+                    onClick={handleCopyLink}
+                  >
+                    Copy link
+                  </Button>
                 </div>
-              ) : null}
+              </div>
+            </div>
+          ) : null}
 
-              {linkError ? (
-                <p className="mt-3 text-xs font-medium text-coral">{linkError}</p>
-              ) : null}
+          {!inAppBrowserName && iosInstallNeeded ? (
+            <GuideBox title="Enable push on iPhone / iPad (3 steps)" tone="amber">
+              <GuideStep step={1} icon={Share}>
+                Tap <strong>Share</strong> in Safari
+              </GuideStep>
+              <GuideStep step={2} icon={Smartphone}>
+                Choose <strong>Add to Home Screen</strong>
+              </GuideStep>
+              <GuideStep step={3} icon={BellRing}>
+                Open ParkPing from your Home Screen, then tap <strong>Enable push alerts</strong>
+              </GuideStep>
+            </GuideBox>
+          ) : null}
 
-              <div className="mt-4 flex flex-wrap items-center gap-2">
+          {!inAppBrowserName && !iosInstallNeeded && pushPermission === 'denied' ? (
+            <>
+              <GuideBox title="Notifications are blocked — fix in 3 steps" tone="coral">
+                <GuideStep step={1} icon={SlidersHorizontal}>
+                  Tap the <strong>sliders / lock icon</strong> next to the URL bar
+                </GuideStep>
+                <GuideStep step={2} icon={BellRing}>
+                  Tap <strong>Permissions → Notifications → Allow</strong>
+                </GuideStep>
+                <GuideStep step={3} icon={RotateCw}>
+                  <strong>Reload</strong> and tap <strong>“Enable push alerts”</strong>
+                </GuideStep>
+              </GuideBox>
+              <div className="mt-2.5 flex flex-wrap items-center gap-2">
                 <Button
-                  variant={user.telegramLinked ? 'secondary' : 'primary'}
+                  variant="secondary"
                   size="sm"
-                  leftIcon={Link2}
-                  loading={linking}
-                  disabled={unlinking || savingChatId}
-                  onClick={handleGenerateLinkCode}
+                  leftIcon={RotateCw}
+                  className="h-10 sm:h-9"
+                  onClick={() => window.location.reload()}
                 >
-                  {user.telegramLinked ? 'Generate a new link code' : 'Link Telegram'}
+                  Reload page
                 </Button>
-                {user.telegramLinked ? (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    leftIcon={Unlink}
-                    loading={unlinking}
-                    disabled={linking || savingChatId}
-                    className="text-coral hover:bg-coral-soft"
-                    onClick={handleUnlinkTelegram}
-                  >
-                    Unlink Telegram
-                  </Button>
-                ) : null}
-                <span className="text-[11px] text-ink-muted">
-                  Codes expire quickly for your security.
-                </span>
               </div>
+            </>
+          ) : null}
 
-              <div className="mt-4 rounded-2xl border border-ink/10 bg-cream/70 p-4">
-                <Field
-                  label="Or link manually with Chat ID"
-                  htmlFor="settings-telegram-chat-id"
-                  hint="Send /start to your bot or @userinfobot on Telegram to get your numeric Chat ID."
-                >
-                  <div className="flex flex-col gap-2 sm:flex-row">
-                    <TextInput
-                      id="settings-telegram-chat-id"
-                      inputMode="numeric"
-                      value={telegramChatId}
-                      onChange={(event) => setTelegramChatId(event.target.value)}
-                      placeholder="e.g. 123456789"
-                      maxLength={20}
-                      disabled={savingChatId || unlinking}
-                      className="flex-1 bg-white"
-                    />
+          {!inAppBrowserName && !iosInstallNeeded && !pushSupported ? (
+            <p className="mt-3 rounded-2xl border border-ink/10 bg-cream/70 px-3.5 py-2.5 text-[11px] leading-5 text-ink-muted">
+              This browser does not support Web Push. Try Chrome, Edge, or Firefox — or install
+              ParkPing on your phone from your browser menu.
+            </p>
+          ) : null}
+
+          {pushSupported && pushConfig && !pushConfig.configured ? (
+            <div className="mt-3 rounded-2xl border border-ink/10 bg-cream/70 px-3.5 py-2.5 text-[11px] leading-5 text-ink-muted">
+              Push alerts are not configured on the server yet. Add{' '}
+              <code className="font-mono">VAPID_PUBLIC_KEY</code> and{' '}
+              <code className="font-mono">VAPID_PRIVATE_KEY</code> to{' '}
+              <code className="font-mono">backend/.env</code> (run{' '}
+              <code className="font-mono">npx web-push generate-vapid-keys</code> once), then
+              restart the backend.
+            </div>
+          ) : null}
+
+          {pushConfigError ? (
+            <p className="mt-3 text-xs font-medium text-coral">
+              Could not check whether push alerts are configured on the server.
+            </p>
+          ) : null}
+
+          {pushError ? (
+            <p className="mt-3 rounded-2xl border border-coral/20 bg-coral-soft px-3 py-2 text-[11px] font-medium leading-5 text-[#A83A24]">
+              {pushError}
+            </p>
+          ) : null}
+
+          {pushEnabled ? (
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <Button
+                variant="secondary"
+                size="sm"
+                leftIcon={Send}
+                loading={pushBusy === 'testing'}
+                disabled={pushBusy !== null || !pushConfig?.configured}
+                className="h-10 sm:h-9"
+                onClick={handleTestPush}
+              >
+                Send test alert
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                leftIcon={Unlink}
+                loading={pushBusy === 'disabling'}
+                disabled={pushBusy !== null}
+                className="h-10 text-coral hover:bg-coral-soft sm:h-9"
+                onClick={handleDisablePush}
+              >
+                Disable on this device
+              </Button>
+              <span className="text-[11px] text-ink-muted">
+                Alerts arrive on this device even when the browser is closed.
+              </span>
+            </div>
+          ) : showEnablePushAction ? (
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <Button
+                variant="primary"
+                size="sm"
+                leftIcon={BellRing}
+                loading={pushBusy === 'enabling'}
+                disabled={pushBusy !== null || !pushSupported || !pushConfig?.configured}
+                className="h-10 sm:h-9"
+                onClick={handleEnablePush}
+              >
+                Enable push alerts
+              </Button>
+              <span className="text-[11px] text-ink-muted">
+                Free forever. No paid push service required.
+              </span>
+            </div>
+          ) : null}
+        </CollapsibleSection>
+
+        <section className="rounded-2xl border border-ink/10 bg-white p-3.5 shadow-card sm:rounded-3xl sm:p-5">
+          <div className="flex items-start gap-2.5 sm:gap-3">
+            <SectionIcon tone="lime">
+              <Download className="h-4 w-4 sm:h-5 sm:w-5" aria-hidden="true" />
+            </SectionIcon>
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                <h2 className="font-display text-[15px] font-bold leading-tight text-ink sm:text-lg">
+                  Install ParkPing App
+                </h2>
+                {install.installed ? (
+                  <Badge tone="success" dot>
+                    App installed
+                  </Badge>
+                ) : null}
+              </div>
+              <p className="mt-0.5 text-[11px] leading-5 text-ink-muted sm:text-xs">
+                {installDescription}
+              </p>
+              {!install.installed && (install.canInstall || inAppBrowserName) ? (
+                <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                  {install.canInstall ? (
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      leftIcon={Download}
+                      loading={install.prompting}
+                      className="h-10 sm:h-9"
+                      onClick={() => void handleInstallApp()}
+                    >
+                      Install ParkPing App
+                    </Button>
+                  ) : null}
+                  {inAppBrowserName ? (
                     <Button
                       variant="secondary"
-                      size="md"
-                      loading={savingChatId}
-                      disabled={savingChatId || unlinking || !telegramChatId.trim()}
-                      onClick={handleSaveManualChatId}
+                      size="sm"
+                      leftIcon={Copy}
+                      className="h-10 sm:h-9"
+                      onClick={() => void handleCopyLink()}
                     >
-                      Save Chat ID
+                      Copy link
                     </Button>
-                  </div>
-                </Field>
-              </div>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
           </div>
         </section>
+
+        <CollapsibleSection
+          id="settings-telegram-body"
+          icon={
+            <SectionIcon tone="sky">
+              <Send className="h-4 w-4 sm:h-5 sm:w-5" aria-hidden="true" />
+            </SectionIcon>
+          }
+          title="Telegram quick replies"
+          badge={
+            user.telegramLinked ? (
+              <Badge tone="success" dot>
+                Linked
+              </Badge>
+            ) : (
+              <Badge tone="neutral">Not linked</Badge>
+            )
+          }
+          summary={
+            user.telegramLinked
+              ? 'Linked — quick replies ready'
+              : 'Link your Telegram to get private alerts'
+          }
+          defaultOpen={false}
+        >
+          <p className="text-[11px] leading-5 text-ink-muted sm:text-xs">
+            Get a private Telegram message when your car is pinged. Reply to the scanner in one
+            tap without sharing your phone number.
+          </p>
+
+          {linkCode ? (
+            <div className="mt-3 rounded-2xl border border-pine/15 bg-mint-50 p-3 sm:p-4">
+              <p className="text-[11px] font-bold uppercase tracking-[0.16em] text-pine">
+                Your link code
+              </p>
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <span className="rounded-xl border border-pine/20 bg-white px-3.5 py-2 font-mono text-base font-bold tracking-[0.16em] text-ink sm:text-lg">
+                  {linkCode.linkCode}
+                </span>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  leftIcon={Copy}
+                  className="h-10 sm:h-9"
+                  onClick={handleCopyCode}
+                >
+                  Copy
+                </Button>
+                {linkCode.deepLinkUrl ? (
+                  <a
+                    href={linkCode.deepLinkUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex h-10 items-center gap-2 rounded-full bg-pine px-3.5 text-xs font-semibold text-cream transition hover:bg-pine-dark sm:h-9"
+                  >
+                    Open Telegram
+                    <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                  </a>
+                ) : null}
+              </div>
+              <p className="mt-2 text-[11px] leading-5 text-ink-muted">
+                {linkCode.botUsername
+                  ? `Send this code to @${linkCode.botUsername.replace(/^@/, '')}. `
+                  : 'Send this code to the ParkPing Telegram bot. '}
+                Expires {formatDateTime(linkCode.expiresAt)}.
+              </p>
+            </div>
+          ) : null}
+
+          {linkError ? (
+            <p className="mt-3 text-xs font-medium text-coral">{linkError}</p>
+          ) : null}
+
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <Button
+              variant={user.telegramLinked ? 'secondary' : 'primary'}
+              size="sm"
+              leftIcon={Link2}
+              loading={linking}
+              disabled={unlinking || savingChatId}
+              className="h-10 sm:h-9"
+              onClick={handleGenerateLinkCode}
+            >
+              {user.telegramLinked ? 'Generate a new link code' : 'Link Telegram'}
+            </Button>
+            {user.telegramLinked ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                leftIcon={Unlink}
+                loading={unlinking}
+                disabled={linking || savingChatId}
+                className="h-10 text-coral hover:bg-coral-soft sm:h-9"
+                onClick={handleUnlinkTelegram}
+              >
+                Unlink Telegram
+              </Button>
+            ) : null}
+            <span className="text-[11px] text-ink-muted">
+              Codes expire quickly for your security.
+            </span>
+          </div>
+
+          <div className="mt-3 rounded-2xl border border-ink/10 bg-cream/70 p-3 sm:mt-4 sm:p-4">
+            <Field
+              label="Or link manually with Chat ID"
+              htmlFor="settings-telegram-chat-id"
+              hint="Send /start to your bot or @userinfobot on Telegram to get your numeric Chat ID."
+            >
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <TextInput
+                  id="settings-telegram-chat-id"
+                  inputMode="numeric"
+                  value={telegramChatId}
+                  onChange={(event) => setTelegramChatId(event.target.value)}
+                  placeholder="e.g. 123456789"
+                  maxLength={20}
+                  disabled={savingChatId || unlinking}
+                  className="flex-1 bg-white"
+                />
+                <Button
+                  variant="secondary"
+                  size="md"
+                  loading={savingChatId}
+                  disabled={savingChatId || unlinking || !telegramChatId.trim()}
+                  onClick={handleSaveManualChatId}
+                >
+                  Save Chat ID
+                </Button>
+              </div>
+            </Field>
+          </div>
+        </CollapsibleSection>
       </div>
 
-      <div className="space-y-5">
-        <section className="rounded-3xl border border-ink/10 bg-white p-5 shadow-card">
-          <h2 className="font-display text-lg font-bold text-ink">Account</h2>
-          <dl className="mt-4 space-y-4">
+      <div className="space-y-3 sm:space-y-5">
+        <CollapsibleSection
+          id="settings-account-body"
+          icon={
+            <SectionIcon tone="cream">
+              <User className="h-4 w-4 sm:h-5 sm:w-5" aria-hidden="true" />
+            </SectionIcon>
+          }
+          title="Account"
+          summary={`${user.name} · ${user.email || 'No email added'}`}
+          defaultOpen={false}
+        >
+          <dl className="space-y-2.5 sm:space-y-4">
             <div className="flex items-center gap-3">
-              <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-cream text-ink-muted">
+              <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-cream text-ink-muted sm:h-9 sm:w-9">
                 <User className="h-4 w-4" aria-hidden="true" />
               </div>
               <div className="min-w-0">
@@ -682,7 +1100,7 @@ export function SettingsPanel() {
               </div>
             </div>
             <div className="flex items-center gap-3">
-              <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-cream text-ink-muted">
+              <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-cream text-ink-muted sm:h-9 sm:w-9">
                 <Smartphone className="h-4 w-4" aria-hidden="true" />
               </div>
               <div className="min-w-0">
@@ -695,7 +1113,7 @@ export function SettingsPanel() {
               </div>
             </div>
             <div className="flex items-center gap-3">
-              <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-cream text-ink-muted">
+              <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-cream text-ink-muted sm:h-9 sm:w-9">
                 <Mail className="h-4 w-4" aria-hidden="true" />
               </div>
               <div className="min-w-0">
@@ -708,7 +1126,7 @@ export function SettingsPanel() {
               </div>
             </div>
             <div className="flex items-center gap-3">
-              <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-cream text-ink-muted">
+              <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-cream text-ink-muted sm:h-9 sm:w-9">
                 <Key className="h-4 w-4" aria-hidden="true" />
               </div>
               <div className="min-w-0">
@@ -722,7 +1140,7 @@ export function SettingsPanel() {
             </div>
           </dl>
 
-          <div className="mt-5 rounded-2xl bg-cream p-3.5">
+          <div className="mt-3 rounded-2xl bg-cream p-3 sm:mt-5 sm:p-3.5">
             <p className="flex items-center gap-1.5 text-[11px] font-bold text-pine">
               <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
               Your number is never public
@@ -736,19 +1154,19 @@ export function SettingsPanel() {
             variant="ghost"
             fullWidth
             leftIcon={LogOut}
-            className="mt-4 text-coral hover:bg-coral-soft"
+            className="mt-3 text-coral hover:bg-coral-soft sm:mt-4"
             onClick={() => setLogoutOpen(true)}
           >
             Log out
           </Button>
-        </section>
+        </CollapsibleSection>
 
-        <section className="rounded-3xl border border-pine/15 bg-mint-50 p-5">
+        <section className="rounded-2xl border border-pine/15 bg-mint-50 p-3.5 sm:rounded-3xl sm:p-5">
           <div className="flex items-center gap-2">
             <MessageCircle className="h-4 w-4 text-pine" aria-hidden="true" />
             <h2 className="text-sm font-bold text-ink">How replies reach you</h2>
           </div>
-          <ul className="mt-3 space-y-2.5 text-xs leading-5 text-ink-muted">
+          <ul className="mt-2.5 space-y-2 text-[11px] leading-5 text-ink-muted sm:mt-3 sm:space-y-2.5 sm:text-xs">
             <li className="flex gap-2">
               <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-pine" aria-hidden="true" />
               In-app alerts always work, even if Telegram or email is offline.

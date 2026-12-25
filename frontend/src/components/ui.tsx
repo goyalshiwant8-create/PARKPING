@@ -242,7 +242,7 @@ export function Toggle({ checked, onChange, label, description, disabled, classN
         disabled={disabled}
         onClick={() => onChange(!checked)}
         className={cn(
-          'relative mt-0.5 inline-flex h-6 w-11 shrink-0 items-center rounded-full border border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pine focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50',
+          'relative mt-0.5 inline-flex h-6 w-11 shrink-0 items-center rounded-full border border-transparent transition-colors before:absolute before:-inset-2 before:content-[""] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pine focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50',
           checked ? 'bg-pine' : 'bg-ink/20',
         )}
       >
@@ -319,7 +319,7 @@ export function EmptyState({ icon: Icon, title, description, action, className }
   return (
     <div
       className={cn(
-        'flex flex-col items-center justify-center rounded-3xl border border-dashed border-ink/15 bg-white/60 px-6 py-14 text-center',
+        'flex flex-col items-center justify-center rounded-3xl border border-dashed border-ink/15 bg-white/60 px-5 py-9 text-center sm:px-6 sm:py-14',
         className,
       )}
     >

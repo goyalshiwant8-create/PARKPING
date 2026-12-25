@@ -5,6 +5,7 @@ import {
   Bell,
   Car,
   CheckCircle2,
+  Download,
   Pause,
   Plus,
   QrCode,
@@ -28,6 +29,7 @@ import { VehicleFormModal } from '../components/VehicleFormModal';
 import { CardStudio } from '../components/CardStudio';
 import { AlertsPanel } from '../components/AlertsPanel';
 import { SettingsPanel } from '../components/SettingsPanel';
+import { useInstallPrompt } from '../hooks/useInstallPrompt';
 
 type Tab = 'vehicles' | 'alerts' | 'settings';
 
@@ -54,6 +56,7 @@ export default function DashboardPage() {
   const { user, signOut } = useAuth();
   const { toast } = useToast();
   const navigate = useNavigate();
+  const install = useInstallPrompt();
   const [searchParams, setSearchParams] = useSearchParams();
 
   const rawTab = searchParams.get('tab');
@@ -174,6 +177,14 @@ export default function DashboardPage() {
     setEditingVehicle(null);
     setFormOpen(true);
   };
+
+  const handleInstallApp = async () => {
+    const accepted = await install.promptInstall();
+    if (accepted) toast('ParkPing installed! Open it from your home screen.', 'success');
+  };
+
+  const showInstallBanner =
+    install.canInstall && !install.installed && !install.bannerDismissed;
 
   const openEdit = (vehicle: OwnerVehicle) => {
     setFormMode('edit');
@@ -367,13 +378,13 @@ export default function DashboardPage() {
       <div className="min-w-0 flex-1">
         {/* Mobile header */}
         <header className="sticky top-0 z-40 border-b border-ink/10 bg-cream/90 backdrop-blur-xl lg:hidden">
-          <div className="flex h-16 items-center justify-between px-5">
+          <div className="flex h-12 items-center justify-between px-3.5">
             <Logo size="sm" />
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
                 onClick={openAdd}
-                className="rounded-full bg-pine p-2.5 text-cream shadow-sm"
+                className="flex h-10 w-10 items-center justify-center rounded-full bg-pine text-cream shadow-sm active:scale-95"
                 aria-label="Add vehicle"
               >
                 <Plus className="h-4 w-4" aria-hidden="true" />
@@ -381,37 +392,12 @@ export default function DashboardPage() {
               <button
                 type="button"
                 onClick={() => setTab('settings')}
-                className="flex h-9 w-9 items-center justify-center rounded-full bg-white text-[11px] font-bold text-pine ring-1 ring-ink/10"
+                className="flex h-10 w-10 items-center justify-center rounded-full bg-white text-[11px] font-bold text-pine ring-1 ring-ink/10 active:scale-95"
                 aria-label="Open settings"
               >
                 {initials(user?.name ?? 'P')}
               </button>
             </div>
-          </div>
-          <div className="flex gap-1 overflow-x-auto px-4 pb-3 no-scrollbar">
-            {NAV_ITEMS.map((item) => {
-              const Icon = item.icon;
-              const selected = activeTab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setTab(item.id)}
-                  className={cn(
-                    'flex shrink-0 items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-bold transition',
-                    selected ? 'bg-pine text-cream' : 'bg-white text-ink-muted ring-1 ring-ink/10',
-                  )}
-                >
-                  <Icon className="h-3.5 w-3.5" aria-hidden="true" />
-                  {item.label}
-                  {item.id === 'alerts' && unreadCount > 0 ? (
-                    <span className="flex h-4 min-w-4 items-center justify-center rounded-full bg-coral px-1 text-[9px] font-bold text-white">
-                      {unreadCount > 9 ? '9+' : unreadCount}
-                    </span>
-                  ) : null}
-                </button>
-              );
-            })}
           </div>
         </header>
 
@@ -431,15 +417,15 @@ export default function DashboardPage() {
           </div>
         </div>
 
-        <main className="px-5 py-6 sm:px-6 lg:px-8 lg:py-8">
+        <main className="px-3 pb-28 pt-3 sm:px-6 sm:pt-5 lg:px-8 lg:pb-8 lg:pt-8">
           <div className="mx-auto max-w-6xl">
-            <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between sm:gap-4">
               <div>
-                <p className="eyebrow">{tabCopy[activeTab].eyebrow}</p>
-                <h1 className="mt-1.5 font-display text-2xl font-extrabold tracking-tight text-ink sm:text-3xl">
+                <p className="eyebrow hidden sm:block">{tabCopy[activeTab].eyebrow}</p>
+                <h1 className="font-display text-xl font-extrabold tracking-tight text-ink sm:mt-1.5 sm:text-3xl">
                   {tabCopy[activeTab].title}
                 </h1>
-                <p className="mt-1.5 max-w-2xl text-sm leading-6 text-ink-muted">
+                <p className="mt-0.5 hidden max-w-2xl text-sm leading-6 text-ink-muted sm:mt-1.5 sm:block">
                   {tabCopy[activeTab].description}
                 </p>
               </div>
@@ -450,14 +436,44 @@ export default function DashboardPage() {
               ) : null}
             </div>
 
+            {showInstallBanner ? (
+              <div className="mt-2.5 flex items-center gap-2 rounded-2xl border border-pine/15 bg-mint-50 px-2.5 py-2 sm:mt-4 sm:gap-3 sm:px-3.5">
+                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-white text-pine shadow-sm">
+                  <Download className="h-4 w-4" aria-hidden="true" />
+                </span>
+                <p className="min-w-0 flex-1 text-[11px] font-semibold leading-4 text-ink sm:text-xs">
+                  Install ParkPing for lock-screen alerts
+                </p>
+                <Button
+                  size="sm"
+                  leftIcon={Download}
+                  loading={install.prompting}
+                  className="h-10 shrink-0 px-3 sm:h-9"
+                  onClick={() => void handleInstallApp()}
+                >
+                  Install
+                </Button>
+                <button
+                  type="button"
+                  onClick={install.dismissBanner}
+                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-ink-muted transition hover:bg-ink/5 hover:text-ink"
+                  aria-label="Dismiss install banner"
+                >
+                  <X className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </div>
+            ) : null}
+
             {showWelcome ? (
-              <div className="mt-5 flex items-start gap-3 rounded-3xl border border-lime-dark/30 bg-lime/30 p-4 sm:p-5">
-                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-lime text-ink">
-                  <Sparkles className="h-5 w-5" aria-hidden="true" />
+              <div className="mt-2.5 flex items-start gap-2.5 rounded-2xl border border-lime-dark/30 bg-lime/30 p-3 sm:mt-5 sm:gap-3 sm:rounded-3xl sm:p-5">
+                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-lime text-ink sm:h-10 sm:w-10 sm:rounded-2xl">
+                  <Sparkles className="h-4 w-4 sm:h-5 sm:w-5" aria-hidden="true" />
                 </div>
                 <div className="min-w-0 flex-1">
-                  <p className="text-sm font-bold text-ink">Your private parking QR is live!</p>
-                  <p className="mt-1 text-xs leading-5 text-ink-soft">
+                  <p className="text-xs font-bold text-ink sm:text-sm">
+                    Your private parking QR is live!
+                  </p>
+                  <p className="mt-0.5 text-[11px] leading-4 text-ink-soft sm:mt-1 sm:text-xs sm:leading-5">
                     Download the high-res lamination card, print it at 3.75 × 5 in, and stick it
                     inside your windshield. No phone number is printed anywhere.
                   </p>
@@ -465,7 +481,7 @@ export default function DashboardPage() {
                 <button
                   type="button"
                   onClick={dismissWelcome}
-                  className="rounded-full p-1.5 text-ink-muted transition hover:bg-ink/5 hover:text-ink"
+                  className="-mr-1 -mt-1 flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-ink-muted transition hover:bg-ink/5 hover:text-ink"
                   aria-label="Dismiss welcome message"
                 >
                   <X className="h-4 w-4" aria-hidden="true" />
@@ -474,8 +490,8 @@ export default function DashboardPage() {
             ) : null}
 
             {error ? (
-              <div className="mt-5 flex flex-col gap-3 rounded-2xl border border-coral/20 bg-coral-soft p-4 sm:flex-row sm:items-center sm:justify-between">
-                <p className="flex items-start gap-2 text-sm font-medium text-[#A83A24]">
+              <div className="mt-2.5 flex flex-col gap-2.5 rounded-2xl border border-coral/20 bg-coral-soft p-3 sm:mt-5 sm:flex-row sm:items-center sm:justify-between sm:p-4">
+                <p className="flex items-start gap-2 text-xs font-medium text-[#A83A24] sm:text-sm">
                   <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
                   {error}
                 </p>
@@ -486,29 +502,29 @@ export default function DashboardPage() {
             ) : null}
 
             {activeTab === 'vehicles' ? (
-              <div className="mt-6">
-                <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+              <div className="mt-3 sm:mt-6">
+                <div className="grid grid-cols-4 gap-1.5 sm:gap-2.5">
                   {stats.map((stat) => {
                     const Icon = stat.icon;
                     return (
                       <div
                         key={stat.label}
-                        className="rounded-2xl border border-ink/10 bg-white p-4 shadow-sm"
+                        className="min-w-0 rounded-xl border border-ink/10 bg-white px-2 py-1.5 shadow-sm sm:rounded-2xl sm:p-4"
                       >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-[10px] font-bold uppercase tracking-[0.14em] text-ink-muted">
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="truncate text-[8px] font-bold uppercase tracking-[0.08em] text-ink-muted sm:text-[10px] sm:tracking-[0.14em]">
                             {stat.label}
                           </span>
                           <span
                             className={cn(
-                              'flex h-7 w-7 items-center justify-center rounded-lg',
+                              'hidden h-7 w-7 shrink-0 items-center justify-center rounded-lg sm:flex',
                               stat.tone,
                             )}
                           >
                             <Icon className="h-3.5 w-3.5" aria-hidden="true" />
                           </span>
                         </div>
-                        <p className="mt-2 font-display text-2xl font-extrabold text-ink">
+                        <p className="mt-0.5 font-display text-lg font-extrabold leading-tight text-ink sm:mt-2 sm:text-2xl">
                           {loading ? '—' : stat.value}
                         </p>
                       </div>
@@ -516,10 +532,12 @@ export default function DashboardPage() {
                   })}
                 </div>
 
-                <div className="mt-7 flex items-center justify-between gap-3">
+                <div className="mt-4 flex items-center justify-between gap-2 sm:mt-7 sm:gap-3">
                   <div>
-                    <h2 className="font-display text-lg font-bold text-ink">Your vehicles</h2>
-                    <p className="mt-0.5 text-xs text-ink-muted">
+                    <h2 className="font-display text-base font-bold text-ink sm:text-lg">
+                      Your vehicles
+                    </h2>
+                    <p className="mt-0.5 hidden text-xs text-ink-muted sm:block">
                       Each vehicle has its own QR, privacy settings and alert history.
                     </p>
                   </div>
@@ -531,14 +549,14 @@ export default function DashboardPage() {
                 </div>
 
                 {loading ? (
-                  <div className="mt-4 grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+                  <div className="mt-3 grid gap-3 sm:mt-4 sm:grid-cols-2 sm:gap-4 xl:grid-cols-3">
                     {[0, 1, 2].map((index) => (
                       <div
                         key={index}
-                        className="overflow-hidden rounded-3xl border border-ink/10 bg-white"
+                        className="overflow-hidden rounded-2xl border border-ink/10 bg-white sm:rounded-3xl"
                       >
-                        <div className="skeleton aspect-[16/10] rounded-none" />
-                        <div className="space-y-3 p-5">
+                        <div className="skeleton hidden aspect-[16/10] rounded-none sm:block" />
+                        <div className="space-y-2.5 p-3.5 sm:space-y-3 sm:p-5">
                           <div className="skeleton h-4 w-1/2" />
                           <div className="skeleton h-6 w-2/3" />
                           <div className="skeleton h-10 w-full rounded-full" />
@@ -547,7 +565,7 @@ export default function DashboardPage() {
                     ))}
                   </div>
                 ) : vehicles.length === 0 ? (
-                  <div className="mt-4">
+                  <div className="mt-3 sm:mt-4">
                     <EmptyState
                       icon={Car}
                       title="No vehicles yet"
@@ -560,7 +578,7 @@ export default function DashboardPage() {
                     />
                   </div>
                 ) : (
-                  <div className="mt-4 grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+                  <div className="mt-3 grid gap-3 sm:mt-4 sm:grid-cols-2 sm:gap-4 xl:grid-cols-3">
                     {vehicles.map((vehicle) => (
                       <VehicleCard
                         key={vehicle.id}
@@ -581,12 +599,17 @@ export default function DashboardPage() {
                   </div>
                 )}
 
-                <div className="mt-8 flex flex-col items-start gap-3 rounded-3xl border border-pine/10 bg-mint-50 p-5 sm:flex-row sm:items-center sm:justify-between">
-                  <div className="flex items-start gap-3">
-                    <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-pine" aria-hidden="true" />
+                <div className="mt-5 flex flex-col items-start gap-2.5 rounded-2xl border border-pine/10 bg-mint-50 p-3 sm:mt-8 sm:flex-row sm:items-center sm:justify-between sm:gap-3 sm:rounded-3xl sm:p-5">
+                  <div className="flex items-start gap-2.5 sm:gap-3">
+                    <CheckCircle2
+                      className="mt-0.5 h-4 w-4 shrink-0 text-pine sm:h-5 sm:w-5"
+                      aria-hidden="true"
+                    />
                     <div>
-                      <p className="text-sm font-bold text-ink">Every QR is private by default</p>
-                      <p className="mt-0.5 text-xs leading-5 text-ink-muted">
+                      <p className="text-xs font-bold text-ink sm:text-sm">
+                        Every QR is private by default
+                      </p>
+                      <p className="mt-0.5 text-[11px] leading-4 text-ink-muted sm:text-xs sm:leading-5">
                         Phone, email, Telegram ID and your full name are never returned to
                         scanners. You control the first name and plate masking per vehicle.
                       </p>
@@ -597,19 +620,57 @@ export default function DashboardPage() {
             ) : null}
 
             {activeTab === 'alerts' ? (
-              <div className="mt-6">
+              <div className="mt-3 sm:mt-6">
                 <AlertsPanel vehicles={vehicles} onUnreadCountChange={setUnreadCount} />
               </div>
             ) : null}
 
             {activeTab === 'settings' ? (
-              <div className="mt-6">
+              <div className="mt-3 sm:mt-6">
                 <SettingsPanel />
               </div>
             ) : null}
           </div>
         </main>
       </div>
+
+      {/* Mobile bottom tab bar */}
+      <nav
+        className="fixed inset-x-0 bottom-0 z-50 border-t border-ink/10 bg-white/95 px-2 pt-1 shadow-[0_-8px_30px_-18px_rgba(11,31,24,0.35)] backdrop-blur-xl lg:hidden"
+        style={{ paddingBottom: 'max(0.35rem, env(safe-area-inset-bottom))' }}
+        aria-label="Dashboard tabs"
+      >
+        <div className="mx-auto grid max-w-md grid-cols-3 gap-1">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const selected = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setTab(item.id)}
+                aria-current={selected ? 'page' : undefined}
+                className={cn(
+                  'flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-2xl px-2 py-1.5 text-[10px] font-bold transition active:scale-[0.98]',
+                  selected
+                    ? 'bg-pine text-cream shadow-sm'
+                    : 'text-ink-muted hover:bg-ink/[0.04] hover:text-ink',
+                )}
+              >
+                <span className="relative">
+                  <Icon className="h-[18px] w-[18px]" aria-hidden="true" />
+                  {item.id === 'alerts' && unreadCount > 0 ? (
+                    <span className="absolute -right-2.5 -top-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-coral px-1 text-[9px] font-bold text-white ring-2 ring-white">
+                      {unreadCount > 9 ? '9+' : unreadCount}
+                    </span>
+                  ) : null}
+                </span>
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
 
       <CardStudio open={studioOpen} onClose={closeStudio} vehicle={studioVehicle} />
 

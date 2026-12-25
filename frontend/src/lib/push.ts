@@ -35,6 +35,63 @@ export function needsIOSInstall(): boolean {
   return isIOS() && !isStandalone();
 }
 
+/** Current browser Notification permission, or 'unsupported' when unavailable. */
+export function getNotificationPermission(): NotificationPermission | 'unsupported' {
+  if (typeof window === 'undefined' || !('Notification' in window)) return 'unsupported';
+  return Notification.permission;
+}
+
+/** True when the user has permanently blocked notifications for ParkPing. */
+export function isNotificationDenied(): boolean {
+  return getNotificationPermission() === 'denied';
+}
+
+const IN_APP_BROWSER_PATTERNS: Array<{ name: string; pattern: RegExp }> = [
+  { name: 'WhatsApp', pattern: /WhatsApp/i },
+  { name: 'Telegram', pattern: /Telegram/i },
+  { name: 'Instagram', pattern: /Instagram/i },
+  { name: 'Facebook', pattern: /FBAN|FBAV|FB_IAB|FBIOS|Messenger|Orca/i },
+  { name: 'Google app', pattern: /\bGSA\//i },
+  { name: 'TikTok', pattern: /BytedanceWebview|musical_ly|TikTok/i },
+  { name: 'Snapchat', pattern: /Snapchat/i },
+  { name: 'LinkedIn', pattern: /LinkedInApp|LinkedIn/i },
+  { name: 'X', pattern: /TwitterAndroid|Twitter/i },
+  { name: 'LINE', pattern: /\bLine\//i },
+  { name: 'WeChat', pattern: /MicroMessenger/i },
+  { name: 'Pinterest', pattern: /Pinterest/i },
+];
+
+/**
+ * Detects in-app / Custom Tab browsers (WhatsApp, Telegram, Instagram,
+ * Facebook, Google app, Android WebView, etc.) where push + install are blocked.
+ * Returns the app name for friendly copy, or null in a normal browser.
+ */
+export function getInAppBrowserName(): string | null {
+  if (typeof navigator === 'undefined') return null;
+  const ua = navigator.userAgent || '';
+  if (!ua) return null;
+
+  for (const { name, pattern } of IN_APP_BROWSER_PATTERNS) {
+    if (pattern.test(ua)) return name;
+  }
+
+  // Android WebView: Chrome/WebView UAs include "; wv)" or a bare Android
+  // WebView Version/4.0 string without a Chrome token.
+  if (/;\s*wv\)/i.test(ua) || /(?:^|[;\s])wv(?:[;\s)]|$)/i.test(ua)) {
+    return 'Android WebView';
+  }
+  if (/\bAndroid\b/i.test(ua) && /Version\/[\d.]+/i.test(ua) && !/Chrome\//i.test(ua)) {
+    return 'Android WebView';
+  }
+
+  return null;
+}
+
+/** True when ParkPing is open inside an in-app / WebView browser. */
+export function isInAppBrowser(): boolean {
+  return getInAppBrowserName() !== null;
+}
+
 /** Feature check for Service Worker + Push + Notifications. */
 export function isPushSupported(): boolean {
   return (
