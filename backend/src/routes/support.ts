@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
-import { Router, type Response } from 'express';
+import { Router, type NextFunction, type Request, type Response } from 'express';
+import multer from 'multer';
 import type { AppConfig } from '../config.js';
 import type { Database, SupportReportRow } from '../db.js';
 import {
@@ -8,8 +9,55 @@ import {
 } from '../middleware/auth.js';
 import { dispatchSupportReportNotifications } from '../services/support.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
+import {
+  InvalidImageError,
+  MAX_PHOTO_BYTES,
+  sanitizeVehiclePhoto,
+} from '../utils/image.js';
 import { SlidingWindowRateLimiter } from '../utils/rateLimit.js';
 import { submitSupportReportSchema } from '../utils/validate.js';
+
+const screenshotUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: MAX_PHOTO_BYTES,
+    files: 1,
+  },
+});
+
+function handleOptionalScreenshotUpload(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): void {
+  const contentType = req.headers['content-type'] ?? '';
+  if (!contentType.includes('multipart/form-data')) {
+    next();
+    return;
+  }
+
+  screenshotUpload.single('screenshot')(req, res, (err: unknown) => {
+    if (!err) {
+      next();
+      return;
+    }
+    if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
+      res.status(413).json({
+        error: {
+          code: 'FILE_TOO_LARGE',
+          message: 'Screenshot exceeds maximum allowed size of 5 MB.',
+        },
+      });
+      return;
+    }
+    res.status(400).json({
+      error: {
+        code: 'UPLOAD_ERROR',
+        message: 'Could not read the attached screenshot.',
+      },
+    });
+  });
+}
 
 export function createSupportRouter(
   db: Database,
@@ -22,6 +70,7 @@ export function createSupportRouter(
   router.post(
     '/',
     requireAuth,
+    handleOptionalScreenshotUpload,
     asyncHandler<AuthenticatedRequest>(async (req: AuthenticatedRequest, res: Response) => {
       const user = req.authUser!;
 
@@ -51,6 +100,25 @@ export function createSupportRouter(
         return;
       }
 
+      let screenshotDataUrl: string | null = null;
+      if (req.file) {
+        try {
+          const sanitized = await sanitizeVehiclePhoto(req.file.buffer);
+          screenshotDataUrl = sanitized.dataUrl;
+        } catch (err) {
+          if (err instanceof InvalidImageError) {
+            res.status(400).json({
+              error: {
+                code: 'INVALID_IMAGE',
+                message: err.message,
+              },
+            });
+            return;
+          }
+          throw err;
+        }
+      }
+
       const id = crypto.randomUUID();
       const now = new Date().toISOString();
       const userAgentHeader = req.get('user-agent');
@@ -67,6 +135,7 @@ export function createSupportRouter(
         message: parsed.data.message,
         page_url: parsed.data.pageUrl ?? null,
         user_agent: userAgent,
+        screenshot_data_url: screenshotDataUrl,
         status: 'open',
         created_at: now,
       };
@@ -74,8 +143,8 @@ export function createSupportRouter(
       await db.run(
         `INSERT INTO support_reports (
           id, user_id, user_name, user_email, category, subject, message,
-          page_url, user_agent, status, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          page_url, user_agent, screenshot_data_url, status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         report.id,
         report.user_id,
         report.user_name,
@@ -85,6 +154,7 @@ export function createSupportRouter(
         report.message,
         report.page_url,
         report.user_agent,
+        report.screenshot_data_url,
         report.status,
         report.created_at
       );
@@ -94,6 +164,7 @@ export function createSupportRouter(
         reportId: report.id,
         status: 'received',
         createdAt: report.created_at,
+        hasScreenshot: Boolean(report.screenshot_data_url),
       });
 
       void dispatchSupportReportNotifications(config, report).catch((err) => {

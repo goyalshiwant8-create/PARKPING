@@ -270,6 +270,7 @@ describe('ParkPing Support Reports API', () => {
       message: 'Line 1 <img src=x onerror=alert(1)>\nLine 2 & "quoted" \'single\'',
       page_url: 'https://parkping.example/x?q="><script>alert(2)</script>',
       user_agent: 'Evil <agent>',
+      screenshot_data_url: null,
       status: 'open',
       created_at: '2026-01-01T00:00:00.000Z',
     };
@@ -297,5 +298,60 @@ describe('ParkPing Support Reports API', () => {
     });
     assert.ok(injectedEmail);
     assert.equal(injectedEmail.replyTo, undefined);
+  });
+
+  it('accepts an optional screenshot via multipart upload, sanitizes to WebP, attaches in email, and rejects non-images', async () => {
+    await withHarness(async (harness) => {
+      const { token } = await registerUser(harness, '5');
+
+      const badForm = new FormData();
+      badForm.append('category', 'bug');
+      badForm.append('subject', 'Bad upload test');
+      badForm.append('message', 'Trying to attach a non-image text file as a screenshot.');
+      badForm.append('screenshot', new Blob(['not an image'], { type: 'text/plain' }), 'notes.txt');
+      const badRes = await fetch(`${harness.baseUrl}/api/support`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        body: badForm,
+      });
+      assert.equal(badRes.status, 400);
+
+      // Minimal valid 1x1 PNG
+      const pngBytes = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+        'base64'
+      );
+      const okForm = new FormData();
+      okForm.append('category', 'bug');
+      okForm.append('subject', 'Screenshot upload test');
+      okForm.append('message', 'Attaching a screenshot showing the UI glitch clearly.');
+      okForm.append('screenshot', new Blob([pngBytes], { type: 'image/png' }), 'error.png');
+
+      const okRes = await fetch(`${harness.baseUrl}/api/support`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        body: okForm,
+      });
+      assert.equal(okRes.status, 201);
+      const body = (await okRes.json()) as {
+        reportId: string;
+        status: string;
+        hasScreenshot: boolean;
+      };
+      assert.equal(body.status, 'received');
+      assert.equal(body.hasScreenshot, true);
+
+      const row = await harness.instance.db.get<SupportReportRow>(
+        'SELECT * FROM support_reports WHERE id = ?',
+        body.reportId
+      );
+      assert.ok(row?.screenshot_data_url?.startsWith('data:image/webp;base64,'));
+
+      const config = loadConfig({ supportEmail: 'owner@example.com' });
+      const email = buildSupportEmailPayload(config, row!);
+      assert.ok(email?.attachments?.length === 1);
+      assert.equal(email!.attachments![0]!.filename, 'screenshot.webp');
+      assert.equal(email!.attachments![0]!.contentType, 'image/webp');
+    });
   });
 });

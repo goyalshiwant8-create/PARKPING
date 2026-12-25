@@ -4,12 +4,10 @@ import {
   Bell,
   BellRing,
   CheckCircle2,
-  ChevronDown,
   Copy,
   Download,
   ExternalLink,
   Key,
-  LifeBuoy,
   Link2,
   LogOut,
   Mail,
@@ -25,7 +23,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import type { PushPublicKeyResponse, TelegramLinkCodeResponse } from '../lib/types';
-import type { SupportCategory, UpdatePreferencesInput } from '../lib/api';
+import type { UpdatePreferencesInput } from '../lib/api';
 import { api, errorMessage, isApiError } from '../lib/api';
 import { copyText, formatDate, formatDateTime } from '../lib/format';
 import {
@@ -47,97 +45,50 @@ import {
   Button,
   ConfirmDialog,
   Field,
-  SelectInput,
-  TextArea,
   TextInput,
   Toggle,
 } from './ui';
 
 type PushPermissionState = NotificationPermission | 'unsupported';
+type SettingsSectionKey = 'profile' | 'push' | 'install' | 'telegram' | 'account';
 
-const SUPPORT_CATEGORY_OPTIONS: Array<{ value: SupportCategory; label: string }> = [
-  { value: 'bug', label: 'Bug / Error' },
-  { value: 'qr_issue', label: 'QR / Scan issue' },
-  { value: 'notifications', label: 'Push / Telegram / Email' },
-  { value: 'account', label: 'Account / Login' },
-  { value: 'other', label: 'Other' },
-];
-
-interface CollapsibleSectionProps {
+interface SectionPanelProps {
   id: string;
+  active: boolean;
   icon: ReactNode;
   title: string;
   badge?: ReactNode;
-  summary?: string;
-  defaultOpen?: boolean;
   children: ReactNode;
 }
 
 /**
- * Settings card that collapses on mobile so the key headers (Profile,
- * Phone push alerts, Telegram) all fit on one screen. Always open on desktop.
+ * Displays only the currently selected Settings panel beneath the square tile grid
+ * so mobile and desktop users can jump straight to any setting without scrolling.
  */
 function CollapsibleSection({
   id,
+  active,
   icon,
   title,
   badge,
-  summary,
-  defaultOpen = false,
   children,
-}: CollapsibleSectionProps) {
-  const [open, setOpen] = useState(defaultOpen);
-  const [isDesktop, setIsDesktop] = useState(
-    () => typeof window !== 'undefined' && window.matchMedia('(min-width: 1024px)').matches,
-  );
-
-  useEffect(() => {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
-    const query = window.matchMedia('(min-width: 1024px)');
-    const onChange = () => setIsDesktop(query.matches);
-    query.addEventListener?.('change', onChange);
-    return () => query.removeEventListener?.('change', onChange);
-  }, []);
-
-  const expanded = isDesktop || open;
-
+}: SectionPanelProps) {
+  if (!active) return null;
   return (
-    <section className="rounded-2xl border border-ink/10 bg-white p-3.5 shadow-card sm:rounded-3xl sm:p-5 lg:p-6">
-      <button
-        type="button"
-        aria-expanded={expanded}
-        aria-controls={id}
-        onClick={() => {
-          if (isDesktop) return;
-          setOpen((value) => !value);
-        }}
-        className="flex min-h-[44px] w-full items-center gap-2.5 text-left sm:gap-3"
-      >
+    <section
+      id={id}
+      className="rounded-2xl border border-ink/10 bg-white p-4 shadow-card sm:rounded-3xl sm:p-5 lg:p-6"
+    >
+      <div className="flex items-center gap-2.5 sm:gap-3">
         {icon}
-        <span className="min-w-0 flex-1">
-          <span className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-            <span className="font-display text-[15px] font-bold leading-tight text-ink sm:text-lg">
-              {title}
-            </span>
-            {badge}
-          </span>
-          {summary ? (
-            <span className="mt-0.5 block truncate text-[11px] font-medium text-ink-muted lg:hidden">
-              {summary}
-            </span>
-          ) : null}
-        </span>
-        <ChevronDown
-          className={cn(
-            'h-4 w-4 shrink-0 text-ink-muted transition-transform lg:hidden',
-            expanded && 'rotate-180',
-          )}
-          aria-hidden="true"
-        />
-      </button>
-      <div id={id} className={cn('mt-3 sm:mt-4 lg:mt-5', expanded ? 'block' : 'hidden')}>
-        {children}
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 sm:gap-2">
+          <h2 className="font-display text-base font-bold leading-tight text-ink sm:text-lg">
+            {title}
+          </h2>
+          {badge}
+        </div>
       </div>
+      <div className="mt-3 sm:mt-4 lg:mt-5">{children}</div>
     </section>
   );
 }
@@ -266,16 +217,7 @@ export function SettingsPanel() {
   const [unlinking, setUnlinking] = useState(false);
   const [savingChatId, setSavingChatId] = useState(false);
   const [linkError, setLinkError] = useState<string | null>(null);
-
-  const [supportCategory, setSupportCategory] = useState<SupportCategory>('bug');
-  const [supportSubject, setSupportSubject] = useState('');
-  const [supportMessage, setSupportMessage] = useState('');
-  const [supportSubmitting, setSupportSubmitting] = useState(false);
-  const [supportError, setSupportError] = useState<string | null>(null);
-  const [supportReceipt, setSupportReceipt] = useState<{
-    reportId: string;
-    createdAt: string;
-  } | null>(null);
+  const [activeSection, setActiveSection] = useState<SettingsSectionKey>('profile');
 
   // Once the owner taps "Open Telegram" and starts the bot, poll/refresh so the
   // Linked badge updates without a manual page reload.
@@ -555,63 +497,6 @@ export function SettingsPanel() {
     }
   };
 
-  const handleSubmitSupportReport = async () => {
-    const trimmedSubject = supportSubject.trim();
-    const trimmedMessage = supportMessage.trim();
-
-    if (trimmedSubject.length < 3) {
-      setSupportError('Please add a short subject (at least 3 characters).');
-      return;
-    }
-    if (trimmedSubject.length > 100) {
-      setSupportError('Subject must be 100 characters or fewer.');
-      return;
-    }
-    if (trimmedMessage.length < 10) {
-      setSupportError('Please describe the problem in at least 10 characters.');
-      return;
-    }
-    if (trimmedMessage.length > 1500) {
-      setSupportError('Description must be 1500 characters or fewer.');
-      return;
-    }
-
-    const pageUrl =
-      typeof window !== 'undefined' ? window.location.href.slice(0, 300) : undefined;
-
-    setSupportSubmitting(true);
-    setSupportError(null);
-    setSupportReceipt(null);
-    try {
-      const response = await api.submitSupportReport({
-        category: supportCategory,
-        subject: trimmedSubject,
-        message: trimmedMessage,
-        ...(pageUrl ? { pageUrl } : {}),
-      });
-      setSupportReceipt({ reportId: response.reportId, createdAt: response.createdAt });
-      setSupportSubject('');
-      setSupportMessage('');
-      setSupportCategory('bug');
-    } catch (error) {
-      if (isApiError(error) && error.status === 429) {
-        const waitSeconds = error.retryAfterSeconds;
-        const waitMinutes = waitSeconds ? Math.max(1, Math.ceil(waitSeconds / 60)) : null;
-        setSupportError(
-          waitMinutes
-            ? `You have sent several reports recently. Please try again in about ${waitMinutes} minute${
-                waitMinutes === 1 ? '' : 's'
-              }.`
-            : 'You have sent several reports recently. Please wait a bit before sending another one.',
-        );
-      } else {
-        setSupportError(errorMessage(error, 'Could not send your report. Please try again.'));
-      }
-    } finally {
-      setSupportSubmitting(false);
-    }
-  };
-
   const handleLogout = async () => {
     setLoggingOut(true);
     await signOut();
@@ -631,8 +516,6 @@ export function SettingsPanel() {
   }
 
   const emailMissing = !email.trim();
-  const supportAccountLabel =
-    user.email || (user.phone.startsWith('email:') ? user.name : user.phone);
   const installDescription = install.installed
     ? 'ParkPing is installed on this device. Open it from your home screen.'
     : inAppBrowserName
@@ -650,24 +533,119 @@ export function SettingsPanel() {
     !iosInstallNeeded &&
     pushPermission !== 'denied';
 
+  const tiles: Array<{
+    key: SettingsSectionKey;
+    label: string;
+    status: string;
+    statusTone: 'ok' | 'warn' | 'muted';
+    icon: LucideIcon;
+  }> = [
+    {
+      key: 'profile',
+      label: 'Profile & alerts',
+      status: emailMissing ? 'Add email' : 'Ready',
+      statusTone: emailMissing ? 'warn' : 'ok',
+      icon: Bell,
+    },
+    {
+      key: 'push',
+      label: 'Phone push',
+      status: pushEnabled
+        ? 'Enabled'
+        : pushPermission === 'denied'
+          ? 'Blocked'
+          : 'Off',
+      statusTone: pushEnabled ? 'ok' : pushPermission === 'denied' ? 'warn' : 'muted',
+      icon: BellRing,
+    },
+    {
+      key: 'install',
+      label: 'Install app',
+      status: install.installed ? 'Installed' : install.canInstall ? 'Ready' : 'Guide',
+      statusTone: install.installed ? 'ok' : 'muted',
+      icon: Download,
+    },
+    {
+      key: 'telegram',
+      label: 'Telegram',
+      status: user.telegramLinked ? 'Linked' : 'Not linked',
+      statusTone: user.telegramLinked ? 'ok' : 'muted',
+      icon: Send,
+    },
+    {
+      key: 'account',
+      label: 'Account',
+      status: 'Manage',
+      statusTone: 'muted',
+      icon: User,
+    },
+  ];
+
   return (
-    <div className="grid gap-3 sm:gap-5 lg:grid-cols-[minmax(0,1.2fr)_minmax(300px,0.8fr)]">
-      <div className="space-y-3 sm:space-y-5">
+    <div className="space-y-4">
+      {/* Square tile buttons — compact grid with zero long scrolling */}
+      <div
+        role="tablist"
+        aria-label="Settings sections"
+        className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 md:grid-cols-5"
+      >
+        {tiles.map((tile) => {
+          const Icon = tile.icon;
+          const active = activeSection === tile.key;
+          return (
+            <button
+              key={tile.key}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => setActiveSection(tile.key)}
+              className={cn(
+                'flex aspect-square flex-col items-center justify-center gap-2 rounded-2xl border p-3 text-center transition active:scale-[0.97] sm:rounded-3xl',
+                active
+                  ? 'border-pine bg-pine text-cream shadow-[0_12px_28px_-14px_rgba(14,90,67,0.8)]'
+                  : 'border-ink/10 bg-white text-ink shadow-card hover:border-pine/35 hover:bg-mint-50',
+              )}
+            >
+              <span
+                className={cn(
+                  'flex h-11 w-11 items-center justify-center rounded-2xl transition',
+                  active ? 'bg-white/15 text-cream' : 'bg-mint-100 text-pine',
+                )}
+              >
+                <Icon className="h-5 w-5" aria-hidden="true" />
+              </span>
+              <span className="font-display text-xs font-bold leading-tight sm:text-[13px]">
+                {tile.label}
+              </span>
+              <span
+                className={cn(
+                  'rounded-full px-2 py-0.5 text-[10px] font-bold leading-tight',
+                  active
+                    ? 'bg-white/20 text-cream'
+                    : tile.statusTone === 'ok'
+                      ? 'bg-mint-100 text-pine'
+                      : tile.statusTone === 'warn'
+                        ? 'bg-amber-soft text-[#8A5B0A]'
+                        : 'bg-cream text-ink-muted',
+                )}
+              >
+                {tile.status}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+
+      <div className="mx-auto max-w-3xl space-y-4">
         <CollapsibleSection
           id="settings-profile-body"
+          active={activeSection === 'profile'}
           icon={
             <SectionIcon tone="mint">
               <Bell className="h-4 w-4 sm:h-5 sm:w-5" aria-hidden="true" />
             </SectionIcon>
           }
           title="Profile & notifications"
-          summary={
-            [
-              user.telegramLinked ? 'Telegram linked' : 'Telegram not linked',
-              pushEnabled ? 'Push on' : 'Push off',
-            ].join(' · ')
-          }
-          defaultOpen={false}
         >
           <p className="text-[11px] leading-5 text-ink-muted sm:text-xs">
             These details stay private. They are never shown on your QR or scan page.
@@ -791,6 +769,7 @@ export function SettingsPanel() {
 
         <CollapsibleSection
           id="settings-push-body"
+          active={activeSection === 'push'}
           icon={
             <SectionIcon tone="lime">
               <BellRing className="h-4 w-4 sm:h-5 sm:w-5" aria-hidden="true" />
@@ -806,18 +785,6 @@ export function SettingsPanel() {
               <Badge tone="neutral">Not enabled</Badge>
             )
           }
-          summary={
-            inAppBrowserName
-              ? `Open in Chrome from ${inAppBrowserName}`
-              : iosInstallNeeded
-                ? 'Add to Home Screen on iPhone first'
-                : pushPermission === 'denied'
-                  ? 'Notifications blocked — 3-step fix'
-                  : pushEnabled
-                    ? 'Enabled on this device'
-                    : '100% free lock-screen alerts'
-          }
-          defaultOpen
         >
           <p className="text-[11px] leading-5 text-ink-muted sm:text-xs">
             100% free forever lock-screen alerts, even when the browser is closed. Install
@@ -971,58 +938,56 @@ export function SettingsPanel() {
           ) : null}
         </CollapsibleSection>
 
-        <section className="rounded-2xl border border-ink/10 bg-white p-3.5 shadow-card sm:rounded-3xl sm:p-5">
-          <div className="flex items-start gap-2.5 sm:gap-3">
+        <CollapsibleSection
+          id="settings-install-body"
+          active={activeSection === 'install'}
+          icon={
             <SectionIcon tone="lime">
               <Download className="h-4 w-4 sm:h-5 sm:w-5" aria-hidden="true" />
             </SectionIcon>
-            <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-                <h2 className="font-display text-[15px] font-bold leading-tight text-ink sm:text-lg">
+          }
+          title="Install ParkPing App"
+          badge={
+            install.installed ? (
+              <Badge tone="success" dot>
+                App installed
+              </Badge>
+            ) : undefined
+          }
+        >
+          <p className="text-xs leading-5 text-ink-muted">{installDescription}</p>
+          {!install.installed && (install.canInstall || inAppBrowserName) ? (
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              {install.canInstall ? (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  leftIcon={Download}
+                  loading={install.prompting}
+                  className="h-10 sm:h-9"
+                  onClick={() => void handleInstallApp()}
+                >
                   Install ParkPing App
-                </h2>
-                {install.installed ? (
-                  <Badge tone="success" dot>
-                    App installed
-                  </Badge>
-                ) : null}
-              </div>
-              <p className="mt-0.5 text-[11px] leading-5 text-ink-muted sm:text-xs">
-                {installDescription}
-              </p>
-              {!install.installed && (install.canInstall || inAppBrowserName) ? (
-                <div className="mt-2.5 flex flex-wrap items-center gap-2">
-                  {install.canInstall ? (
-                    <Button
-                      variant="primary"
-                      size="sm"
-                      leftIcon={Download}
-                      loading={install.prompting}
-                      className="h-10 sm:h-9"
-                      onClick={() => void handleInstallApp()}
-                    >
-                      Install ParkPing App
-                    </Button>
-                  ) : null}
-                  {inAppBrowserName ? (
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      leftIcon={Copy}
-                      className="h-10 sm:h-9"
-                      onClick={() => void handleCopyLink()}
-                    >
-                      Copy link
-                    </Button>
-                  ) : null}
-                </div>
+                </Button>
+              ) : null}
+              {inAppBrowserName ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  leftIcon={Copy}
+                  className="h-10 sm:h-9"
+                  onClick={() => void handleCopyLink()}
+                >
+                  Copy link
+                </Button>
               ) : null}
             </div>
-          </div>
-        </section>
+          ) : null}
+        </CollapsibleSection>
 
         <CollapsibleSection
           id="settings-telegram-body"
+          active={activeSection === 'telegram'}
           icon={
             <SectionIcon tone="sky">
               <Send className="h-4 w-4 sm:h-5 sm:w-5" aria-hidden="true" />
@@ -1038,12 +1003,6 @@ export function SettingsPanel() {
               <Badge tone="neutral">Not linked</Badge>
             )
           }
-          summary={
-            user.telegramLinked
-              ? 'Linked — quick replies ready'
-              : 'Link your Telegram to get private alerts'
-          }
-          defaultOpen={false}
         >
           <p className="text-[11px] leading-5 text-ink-muted sm:text-xs">
             Get a private Telegram message when your car is pinged. Reply to the scanner in one
@@ -1158,14 +1117,13 @@ export function SettingsPanel() {
       <div className="space-y-3 sm:space-y-5">
         <CollapsibleSection
           id="settings-account-body"
+          active={activeSection === 'account'}
           icon={
             <SectionIcon tone="cream">
               <User className="h-4 w-4 sm:h-5 sm:w-5" aria-hidden="true" />
             </SectionIcon>
           }
           title="Account"
-          summary={`${user.name} · ${user.email || 'No email added'}`}
-          defaultOpen={false}
         >
           <dl className="space-y-2.5 sm:space-y-4">
             <div className="flex items-center gap-3">
@@ -1239,134 +1197,6 @@ export function SettingsPanel() {
           >
             Log out
           </Button>
-        </CollapsibleSection>
-
-        <CollapsibleSection
-          id="settings-support-body"
-          icon={
-            <SectionIcon tone="sky">
-              <LifeBuoy className="h-4 w-4 sm:h-5 sm:w-5" aria-hidden="true" />
-            </SectionIcon>
-          }
-          title="Report a problem"
-          summary="Send feedback directly to the owner"
-          defaultOpen={false}
-        >
-          <p className="text-[11px] leading-5 text-ink-muted sm:text-xs">
-            Found a bug or something not working? Send a private report and we’ll look into it.
-          </p>
-
-          {supportReceipt ? (
-            <div className="mt-3 flex items-start gap-2.5 rounded-2xl border border-pine/15 bg-mint-50 px-3.5 py-3">
-              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-pine" aria-hidden="true" />
-              <div className="min-w-0 flex-1">
-                <p className="text-xs font-bold text-ink">Report received — thank you!</p>
-                <p className="mt-0.5 break-all text-[11px] leading-5 text-ink-muted">
-                  Ticket ID:{' '}
-                  <code className="font-mono font-semibold text-pine">
-                    {supportReceipt.reportId}
-                  </code>
-                </p>
-                <p className="mt-0.5 text-[11px] leading-5 text-ink-muted">
-                  We’ll review it from your account. Keep this ticket ID for reference.
-                </p>
-              </div>
-            </div>
-          ) : null}
-
-          <div className="mt-3 grid gap-3 sm:grid-cols-2">
-            <Field label="Category" htmlFor="support-category">
-              <SelectInput
-                id="support-category"
-                value={supportCategory}
-                onChange={(event) => {
-                  setSupportCategory(event.target.value as SupportCategory);
-                  if (supportError) setSupportError(null);
-                }}
-                disabled={supportSubmitting}
-              >
-                {SUPPORT_CATEGORY_OPTIONS.map((option) => (
-                  <option key={option.value} value={option.value}>
-                    {option.label}
-                  </option>
-                ))}
-              </SelectInput>
-            </Field>
-            <Field label="Subject" htmlFor="support-subject">
-              <TextInput
-                id="support-subject"
-                value={supportSubject}
-                onChange={(event) => {
-                  setSupportSubject(event.target.value);
-                  if (supportError) setSupportError(null);
-                }}
-                placeholder="Short summary"
-                maxLength={100}
-                disabled={supportSubmitting}
-              />
-            </Field>
-          </div>
-
-          <Field
-            className="mt-3"
-            label={
-              <>
-                Description{' '}
-                <span className="font-medium text-ink-muted">
-                  ({supportMessage.length}/1500)
-                </span>
-              </>
-            }
-            htmlFor="support-message"
-            hint="Include what you were doing and what went wrong."
-          >
-            <TextArea
-              id="support-message"
-              value={supportMessage}
-              onChange={(event) => {
-                setSupportMessage(event.target.value);
-                if (supportError) setSupportError(null);
-              }}
-              placeholder="Tell us what happened…"
-              maxLength={1500}
-              rows={4}
-              disabled={supportSubmitting}
-              className="min-h-[108px] bg-white"
-            />
-          </Field>
-
-          <div className="mt-3 flex items-start gap-2 rounded-2xl border border-ink/10 bg-cream/70 px-3 py-2.5 text-[11px] leading-5 text-ink-muted">
-            <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-pine" aria-hidden="true" />
-            <p>
-              Sent from your account:{' '}
-              <span className="font-semibold text-ink">{supportAccountLabel}</span>. Your current
-              page URL and browser info are attached automatically.
-            </p>
-          </div>
-
-          {supportError ? (
-            <div
-              role="alert"
-              className="mt-3 rounded-2xl border border-coral/20 bg-coral-soft px-3.5 py-2.5 text-xs font-medium text-[#A83A24]"
-            >
-              {supportError}
-            </div>
-          ) : null}
-
-          <div className="mt-3 flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
-            <p className="text-[11px] leading-5 text-ink-muted">
-              Only the ParkPing owner can see your report.
-            </p>
-            <Button
-              onClick={() => void handleSubmitSupportReport()}
-              loading={supportSubmitting}
-              disabled={supportSubmitting}
-              leftIcon={Send}
-              className="w-full sm:w-auto"
-            >
-              Send report
-            </Button>
-          </div>
         </CollapsibleSection>
 
         <section className="rounded-2xl border border-pine/15 bg-mint-50 p-3.5 sm:rounded-3xl sm:p-5">

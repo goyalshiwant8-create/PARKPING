@@ -82,6 +82,7 @@ export interface SupportReportRow {
   message: string;
   page_url: string | null;
   user_agent: string | null;
+  screenshot_data_url: string | null;
   status: 'open' | 'resolved';
   created_at: string;
 }
@@ -221,6 +222,7 @@ const SCHEMA_SQL = `
     message TEXT NOT NULL,
     page_url TEXT,
     user_agent TEXT,
+    screenshot_data_url TEXT,
     status TEXT NOT NULL DEFAULT 'open',
     created_at TEXT NOT NULL
   );
@@ -380,6 +382,16 @@ class PostgresDatabase implements Database {
       await this.pool.query('ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS photo_data_url TEXT');
     }
 
+    const supportCols = await this.pool.query<{ column_name: string }>(
+      `SELECT column_name FROM information_schema.columns
+       WHERE table_schema = current_schema() AND table_name = 'support_reports'`
+    );
+    if (!supportCols.rows.some((c) => c.column_name === 'screenshot_data_url')) {
+      await this.pool.query(
+        'ALTER TABLE support_reports ADD COLUMN IF NOT EXISTS screenshot_data_url TEXT'
+      );
+    }
+
     await this.pool.query(
       'CREATE INDEX IF NOT EXISTS idx_users_email_lower ON users (LOWER(email))'
     );
@@ -502,6 +514,13 @@ function createSqliteDatabase(dbPath: string): Database {
   }>;
   if (!vehicleCols.some((c) => c.name === 'photo_data_url')) {
     sqlite.exec('ALTER TABLE vehicles ADD COLUMN photo_data_url TEXT;');
+  }
+
+  const supportCols = sqlite.prepare('PRAGMA table_info(support_reports)').all() as Array<{
+    name: string;
+  }>;
+  if (!supportCols.some((c) => c.name === 'screenshot_data_url')) {
+    sqlite.exec('ALTER TABLE support_reports ADD COLUMN screenshot_data_url TEXT;');
   }
 
   sqlite.exec(

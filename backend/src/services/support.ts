@@ -1,6 +1,7 @@
 import nodemailer from 'nodemailer';
 import type { AppConfig } from '../config.js';
 import type { SupportReportRow } from '../db.js';
+import { parseImageDataUrl } from '../utils/image.js';
 import { sendTelegramMessage } from './telegram.js';
 
 export const SUPPORT_CATEGORY_LABELS: Record<SupportReportRow['category'], string> = {
@@ -57,6 +58,7 @@ export function buildSupportEmailPayload(
   text: string;
   html: string;
   replyTo?: string;
+  attachments?: Array<{ filename: string; content: Buffer; contentType: string }>;
 } | null {
   const recipient = (config.supportEmail || config.smtpUser || '').trim();
   if (!recipient) return null;
@@ -77,6 +79,19 @@ export function buildSupportEmailPayload(
   );
   const replyTo = validReplyTo(report.user_email);
 
+  const parsedScreenshot = report.screenshot_data_url
+    ? parseImageDataUrl(report.screenshot_data_url)
+    : null;
+  const attachments = parsedScreenshot
+    ? [
+        {
+          filename: 'screenshot.webp',
+          content: parsedScreenshot.buffer,
+          contentType: parsedScreenshot.mimeType,
+        },
+      ]
+    : undefined;
+
   const text = [
     'New ParkPing support report',
     `Report ID: ${report.id}`,
@@ -84,13 +99,20 @@ export function buildSupportEmailPayload(
     `From: ${report.user_name}`,
     `Account email: ${report.user_email || 'Not provided'}`,
     `Subject: ${report.subject}`,
+    parsedScreenshot ? 'Screenshot: attached (screenshot.webp)' : '',
     '',
     report.message,
     '',
     `Page URL: ${report.page_url || 'Not provided'}`,
     `User agent: ${report.user_agent || 'Unknown'}`,
     `Created at: ${report.created_at}`,
-  ].join('\n');
+  ]
+    .filter((line) => line !== undefined)
+    .join('\n');
+
+  const screenshotNoteHtml = parsedScreenshot
+    ? '<p style="font-size: 12px; color: #166534; font-weight: 700;">Screenshot attached: screenshot.webp</p>'
+    : '';
 
   const html = `
     <div style="font-family: sans-serif; max-width: 600px; margin: 0 auto;">
@@ -118,6 +140,7 @@ export function buildSupportEmailPayload(
       </table>
       <h3 style="margin-bottom: 6px;">Message</h3>
       <p style="white-space: normal; line-height: 1.55; background: #f8f7f2; border-radius: 10px; padding: 12px 14px;">${safeMessage}</p>
+      ${screenshotNoteHtml}
       <h3 style="margin-bottom: 6px;">Context</h3>
       <p style="font-size: 12px; color: #4b5563; line-height: 1.6; word-break: break-all;">
         <strong>Page URL:</strong> ${safePageUrl}<br />
@@ -136,6 +159,7 @@ export function buildSupportEmailPayload(
     text,
     html,
     ...(replyTo ? { replyTo } : {}),
+    ...(attachments ? { attachments } : {}),
   };
 }
 
@@ -186,10 +210,45 @@ export async function sendSupportReportEmail(
       text: payload.text,
       html: payload.html,
       ...(payload.replyTo ? { replyTo: payload.replyTo } : {}),
+      ...(payload.attachments ? { attachments: payload.attachments } : {}),
     });
     return true;
   } catch (err) {
     console.error('[ParkPing] Support email dispatch failed:', err);
+    return false;
+  }
+}
+
+async function sendSupportTelegramPhoto(
+  config: AppConfig,
+  chatId: string,
+  screenshotDataUrl: string,
+  caption: string
+): Promise<boolean> {
+  if (!config.telegramBotToken) return false;
+  const parsed = parseImageDataUrl(screenshotDataUrl);
+  if (!parsed) return false;
+
+  const form = new FormData();
+  form.append('chat_id', chatId);
+  form.append('caption', caption.slice(0, 1000));
+  form.append(
+    'photo',
+    new Blob([new Uint8Array(parsed.buffer)], { type: parsed.mimeType }),
+    'screenshot.webp'
+  );
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    const res = await fetch(
+      `https://api.telegram.org/bot${config.telegramBotToken}/sendPhoto`,
+      { method: 'POST', body: form, signal: controller.signal }
+    );
+    clearTimeout(timer);
+    return res.ok;
+  } catch (err) {
+    console.error('[ParkPing] Support Telegram sendPhoto failed:', err);
     return false;
   }
 }
@@ -199,7 +258,21 @@ export async function sendSupportReportTelegram(
   report: SupportReportRow
 ): Promise<boolean> {
   if (!config.telegramBotToken || !config.adminTelegramChatId) return false;
-  return sendTelegramMessage(config, config.adminTelegramChatId, buildSupportTelegramHtml(report));
+  const textOk = await sendTelegramMessage(
+    config,
+    config.adminTelegramChatId,
+    buildSupportTelegramHtml(report)
+  );
+  if (report.screenshot_data_url) {
+    const caption = `Screenshot for ticket ${report.id}: ${report.subject}`;
+    await sendSupportTelegramPhoto(
+      config,
+      config.adminTelegramChatId,
+      report.screenshot_data_url,
+      caption
+    );
+  }
+  return textOk;
 }
 
 /**

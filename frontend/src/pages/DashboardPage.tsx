@@ -6,6 +6,7 @@ import {
   Car,
   CheckCircle2,
   Download,
+  LifeBuoy,
   Pause,
   Plus,
   QrCode,
@@ -29,20 +30,23 @@ import { VehicleFormModal } from '../components/VehicleFormModal';
 import { CardStudio } from '../components/CardStudio';
 import { AlertsPanel } from '../components/AlertsPanel';
 import { SettingsPanel } from '../components/SettingsPanel';
+import { SupportReportCard } from '../components/SupportReportCard';
 import { useInstallPrompt } from '../hooks/useInstallPrompt';
 
-type Tab = 'vehicles' | 'alerts' | 'settings';
+type Tab = 'vehicles' | 'alerts' | 'settings' | 'report';
 
 interface NavItem {
   id: Tab;
   label: string;
+  mobileLabel: string;
   icon: LucideIcon;
 }
 
 const NAV_ITEMS: NavItem[] = [
-  { id: 'vehicles', label: 'Vehicles', icon: Car },
-  { id: 'alerts', label: 'Alert inbox', icon: Bell },
-  { id: 'settings', label: 'Settings', icon: Settings },
+  { id: 'vehicles', label: 'Vehicles', mobileLabel: 'Vehicles', icon: Car },
+  { id: 'alerts', label: 'Alert inbox', mobileLabel: 'Alerts', icon: Bell },
+  { id: 'settings', label: 'Settings', mobileLabel: 'Settings', icon: Settings },
+  { id: 'report', label: 'Report a problem', mobileLabel: 'Report', icon: LifeBuoy },
 ];
 
 interface ConfirmAction {
@@ -60,7 +64,10 @@ export default function DashboardPage() {
   const [searchParams, setSearchParams] = useSearchParams();
 
   const rawTab = searchParams.get('tab');
-  const activeTab: Tab = rawTab === 'alerts' || rawTab === 'settings' ? rawTab : 'vehicles';
+  const activeTab: Tab =
+    rawTab === 'alerts' || rawTab === 'settings' || rawTab === 'report'
+      ? rawTab
+      : 'vehicles';
   const studioId = searchParams.get('studio');
   const showWelcome = searchParams.get('welcome') === '1';
 
@@ -293,6 +300,11 @@ export default function DashboardPage() {
       eyebrow: 'Account',
       title: 'Settings & notifications',
       description: 'Choose how ParkPing reaches you — and keep every contact detail private.',
+    },
+    report: {
+      eyebrow: 'Support',
+      title: 'Report a problem',
+      description: 'Send a bug report with an optional screenshot straight to the ParkPing owner.',
     },
   };
 
@@ -630,6 +642,12 @@ export default function DashboardPage() {
                 <SettingsPanel />
               </div>
             ) : null}
+
+            {activeTab === 'report' ? (
+              <div className="mt-3 sm:mt-6">
+                <SupportReportCard />
+              </div>
+            ) : null}
           </div>
         </main>
       </div>
@@ -640,7 +658,7 @@ export default function DashboardPage() {
         style={{ paddingBottom: 'max(0.35rem, env(safe-area-inset-bottom))' }}
         aria-label="Dashboard tabs"
       >
-        <div className="mx-auto grid max-w-md grid-cols-3 gap-1">
+        <div className="mx-auto grid max-w-md grid-cols-4 gap-1">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const selected = activeTab === item.id;
@@ -651,7 +669,7 @@ export default function DashboardPage() {
                 onClick={() => setTab(item.id)}
                 aria-current={selected ? 'page' : undefined}
                 className={cn(
-                  'flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-2xl px-2 py-1.5 text-[10px] font-bold transition active:scale-[0.98]',
+                  'flex min-h-[48px] flex-col items-center justify-center gap-0.5 rounded-2xl px-1.5 py-1.5 text-[10px] font-bold transition active:scale-[0.98]',
                   selected
                     ? 'bg-pine text-cream shadow-sm'
                     : 'text-ink-muted hover:bg-ink/[0.04] hover:text-ink',
@@ -665,7 +683,7 @@ export default function DashboardPage() {
                     </span>
                   ) : null}
                 </span>
-                <span>{item.label}</span>
+                <span className="truncate">{item.mobileLabel}</span>
               </button>
             );
           })}

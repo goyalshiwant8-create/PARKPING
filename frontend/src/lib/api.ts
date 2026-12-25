@@ -342,12 +342,14 @@ export interface SubmitSupportReportInput {
   subject: string;
   message: string;
   pageUrl?: string;
+  screenshot?: File | null;
 }
 
 export interface SubmitSupportReportResponse {
   reportId: string;
   status: 'received';
   createdAt: string;
+  hasScreenshot?: boolean;
 }
 
 export interface UpdateVehicleInput {
@@ -556,10 +558,28 @@ export const api = {
       },
     ),
 
-  /* Support / feedback (logged-in owners only) */
-  submitSupportReport: (input: SubmitSupportReportInput) =>
-    request<SubmitSupportReportResponse>('/api/support', {
+  /* Support / feedback (logged-in owners only, optional screenshot attachment) */
+  submitSupportReport: (input: SubmitSupportReportInput) => {
+    if (input.screenshot) {
+      const form = new FormData();
+      form.append('category', input.category);
+      form.append('subject', input.subject);
+      form.append('message', input.message);
+      if (input.pageUrl) form.append('pageUrl', input.pageUrl);
+      form.append('screenshot', input.screenshot);
+      return request<SubmitSupportReportResponse>('/api/support', {
+        method: 'POST',
+        body: form,
+      });
+    }
+    return request<SubmitSupportReportResponse>('/api/support', {
       method: 'POST',
-      body: JSON.stringify(input),
-    }),
+      body: JSON.stringify({
+        category: input.category,
+        subject: input.subject,
+        message: input.message,
+        ...(input.pageUrl ? { pageUrl: input.pageUrl } : {}),
+      }),
+    });
+  },
 };
