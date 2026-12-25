@@ -1,0 +1,8 @@
+User-agent: *
+Allow: /
+Disallow: /dashboard
+Disallow: /create
+Disallow: /v/
+Disallow: /scan/
+Disallow: /reply/
+Sitemap: https://parkping-ten.vercel.app/sitemap.xml
