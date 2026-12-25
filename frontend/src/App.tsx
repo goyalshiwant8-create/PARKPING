@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useState } from 'react';
 import { Route, Routes } from 'react-router-dom';
 import { Loader2 } from 'lucide-react';
 import { subscribeToServerWakeUp } from './lib/api';
+import { registerServiceWorker } from './lib/push';
 import { RequireAuth } from './components/RequireAuth';
 import { ScrollToTop } from './components/ScrollToTop';
 import LandingPage from './pages/LandingPage';
@@ -51,6 +52,11 @@ function RouteFallback() {
 }
 
 export default function App() {
+  // Register the PWA service worker once so Web Push works even when closed.
+  useEffect(() => {
+    void registerServiceWorker();
+  }, []);
+
   return (
     <>
       <ScrollToTop />

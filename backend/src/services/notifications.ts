@@ -1,12 +1,14 @@
 import nodemailer from 'nodemailer';
 import type { NotificationChannel } from '../../../shared/types.js';
 import type { AppConfig } from '../config.js';
-import type { AlertRow, UserRow, VehicleRow } from '../db.js';
+import type { AlertRow, Database, UserRow, VehicleRow } from '../db.js';
 import { maskPlate } from '../utils/crypto.js';
 import { PRESET_REASONS } from '../utils/validate.js';
+import { buildAlertPushPayload, isPushConfigured, sendPushToUser } from './push.js';
 import { sendTelegramMessage } from './telegram.js';
 
 export interface NotificationDispatchInput {
+  db: Database;
   config: AppConfig;
   owner: UserRow;
   vehicle: VehicleRow;
@@ -32,6 +34,7 @@ function escapeHtml(text: string): string {
 }
 
 export const defaultNotificationDispatcher: NotificationDispatcher = async ({
+  db,
   config,
   owner,
   vehicle,
@@ -47,6 +50,30 @@ export const defaultNotificationDispatcher: NotificationDispatcher = async ({
     alert.id
   )}&token=${encodeURIComponent(alert.owner_reply_token)}`;
   const masked = maskPlate(vehicle.plate_number);
+
+  // 0. Phone Web Push (100% free, lock-screen alerts even when the browser is closed).
+  // Started first and independently so slow Telegram/SMTP relays never delay it.
+  const pushTask =
+    isPushConfigured(config) && owner.notify_push === 1
+      ? sendPushToUser(
+          db,
+          config,
+          owner.id,
+          buildAlertPushPayload({
+            alertId: alert.id,
+            ownerReplyToken: alert.owner_reply_token,
+            reasonLabel,
+            publicTag: vehicle.public_tag,
+            maskedPlate: masked,
+            vehicleLabel: vehicle.vehicle_label,
+            message: alert.message,
+            scannerHint: alert.scanner_hint,
+          })
+        ).catch((err) => {
+          console.error('[ParkPing] Web Push dispatch failed:', err);
+          return null;
+        })
+      : Promise.resolve(null);
 
   // 1. Telegram Bot relay (100% free & instant)
   if (config.telegramBotToken && owner.notify_telegram === 1 && owner.telegram_chat_id) {
@@ -130,6 +157,11 @@ export const defaultNotificationDispatcher: NotificationDispatcher = async ({
     } catch (err) {
       console.error('[ParkPing] Email dispatch failed:', err);
     }
+  }
+
+  const pushResult = await pushTask;
+  if (pushResult && pushResult.sent > 0) {
+    channels.push('push');
   }
 
   return channels;

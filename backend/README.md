@@ -42,7 +42,15 @@ npm run build
    - When Telegram is not configured, the link-code endpoint returns `503 TELEGRAM_NOT_CONFIGURED` with a clear message instead of issuing a dead code.
 2. **Email Relay (SMTP):**
    - Set `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, and `SMTP_FROM` in `.env`.
-3. **In-App Inbox:**
+3. **Phone Web Push (100% Free Forever — lock-screen alerts even when the browser is closed):**
+   - Generate a VAPID key pair once: `npx web-push generate-vapid-keys` (run inside `backend/`).
+   - Set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and optionally `VAPID_SUBJECT` (defaults to `mailto:alerts@parkping.local`; use a `mailto:` address or `https:` URL you control) in `backend/.env`, then restart the backend.
+   - Uses the standard Web Push protocol via `web-push` and the browser's built-in push service (FCM / Mozilla / Apple) — no paid service or per-message cost.
+   - Owners enable it in **Settings → Phone push alerts (Free)** (`GET /api/auth/push/public-key`, `POST /api/auth/push/subscribe`, `POST /api/auth/push/test`, `DELETE /api/auth/push/subscribe`).
+   - Dispatch sends asynchronously after the scanner's `201` response; expired subscriptions (push service `404`/`410`) are deleted automatically.
+   - On iPhone/iPad, the app must be installed via **Share → Add to Home Screen** (iOS 16.4+) before push can be enabled.
+   - Never commit real VAPID private keys; leave the values blank when push is not configured (endpoints then return `503 PUSH_NOT_CONFIGURED` / `{ configured: false }`).
+4. **In-App Inbox:**
    - Always works out of the box with zero external configuration (`GET /api/alerts` + `POST /api/alerts/:alertId/reply`).
 
 ## Firebase Email Login

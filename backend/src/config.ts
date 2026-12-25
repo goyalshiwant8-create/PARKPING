@@ -22,6 +22,9 @@ export interface AppConfig {
   firebaseProjectId: string | null;
   firebaseClientEmail: string | null;
   firebasePrivateKey: string | null;
+  vapidPublicKey: string | null;
+  vapidPrivateKey: string | null;
+  vapidSubject: string;
   scanAlertLimitPerWindow: number;
   scanAlertWindowMs: number;
 }
@@ -92,6 +95,9 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     firebasePrivateKey: process.env.FIREBASE_PRIVATE_KEY
       ? process.env.FIREBASE_PRIVATE_KEY.replace(/\\n/g, '\n').trim() || null
       : null,
+    vapidPublicKey: process.env.VAPID_PUBLIC_KEY?.trim() || null,
+    vapidPrivateKey: process.env.VAPID_PRIVATE_KEY?.trim() || null,
+    vapidSubject: process.env.VAPID_SUBJECT?.trim() || 'mailto:alerts@parkping.local',
     scanAlertLimitPerWindow: 3,
     scanAlertWindowMs: 10 * 60 * 1000,
     ...overrides,

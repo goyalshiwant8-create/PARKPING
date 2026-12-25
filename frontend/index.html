@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="theme-color" content="#0E5A43" />
+    <meta name="theme-color" content="#14532d" />
     <meta name="color-scheme" content="light" />
     <title>ParkPing — Private parking QR. No phone number shared.</title>
     <meta
@@ -16,7 +16,16 @@
       content="They scan. You reply. Your phone number stays private."
     />
     <meta property="og:type" content="website" />
+    <!-- Installable PWA (100% free forever) + Web Push notifications -->
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <meta name="application-name" content="ParkPing" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="ParkPing" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link

@@ -38,7 +38,7 @@ Every non-2xx response returns JSON matching `ApiErrorResponse`:
 }
 ```
 Common error codes:
-`VALIDATION_ERROR` (400), `UNAUTHORIZED` (401), `FORBIDDEN` (403), `NOT_FOUND` (404), `QR_NOT_FOUND` (404), `PHONE_ALREADY_EXISTS` (409), `EMAIL_ALREADY_EXISTS` (409), `EMAIL_AMBIGUOUS` (409), `CONFLICT` (409), `QR_PAUSED` (409), `INVALID_IMAGE` (400), `UPLOAD_ERROR` (400), `FILE_TOO_LARGE` (413), `PAYLOAD_TOO_LARGE` (413), `RATE_LIMITED` (429), `TELEGRAM_NOT_CONFIGURED` (503).
+`VALIDATION_ERROR` (400), `UNAUTHORIZED` (401), `FORBIDDEN` (403), `NOT_FOUND` (404), `QR_NOT_FOUND` (404), `PHONE_ALREADY_EXISTS` (409), `EMAIL_ALREADY_EXISTS` (409), `EMAIL_AMBIGUOUS` (409), `CONFLICT` (409), `QR_PAUSED` (409), `INVALID_IMAGE` (400), `UPLOAD_ERROR` (400), `FILE_TOO_LARGE` (413), `PAYLOAD_TOO_LARGE` (413), `RATE_LIMITED` (429), `TELEGRAM_NOT_CONFIGURED` (503), `PUSH_NOT_CONFIGURED` (503), `NO_PUSH_SUBSCRIPTIONS` (400).
 
 ---
 
@@ -82,8 +82,20 @@ Common error codes:
 - `GET /api/auth/me` *(Auth required)*
   - **200:** `{ user: OwnerProfile }`
 - `PATCH /api/auth/preferences` *(Auth required)*
-  - **Body (JSON):** `{ name?, email?, telegramChatId?, notifyTelegram?, notifyEmail?, notifyInApp? }`
-  - **200:** `{ user: OwnerProfile }`
+  - **Body (JSON):** `{ name?, email?, telegramChatId?, notifyTelegram?, notifyEmail?, notifyPush?, notifyInApp? }`
+  - **200:** `{ user: OwnerProfile }` (`OwnerProfile` includes `notifyPush`; push endpoints/keys are never exposed)
+- `GET /api/auth/push/public-key`
+  - **200:** `PushPublicKeyResponse` (`{ configured, publicKey }`) — public VAPID key for the browser Push API (`publicKey: null` when unconfigured)
+- `POST /api/auth/push/subscribe` *(Auth required)*
+  - **Body (JSON):** `PushSubscriptionPayload` from `PushSubscription.toJSON()` (`{ endpoint, keys: { p256dh, auth }, expirationTime? }`)
+  - Upserts the subscription for the current owner keyed by unique `endpoint`; never returns endpoint/keys.
+  - **201:** `{ ok: true, subscription: { id, createdAt } }`
+- `DELETE /api/auth/push/subscribe` *(Auth required)*
+  - **Body (JSON, optional):** `{ endpoint }` (or `?endpoint=...` query). Deletes that device's subscription for the current owner, or all of the current owner's subscriptions when omitted.
+  - **200:** `{ ok: true, removed }`
+- `POST /api/auth/push/test` *(Auth required)*
+  - Sends a sample "ParkPing test notification" to all saved devices of the current owner.
+  - **200:** `{ ok, sent, failed, removed }`; **400 `NO_PUSH_SUBSCRIPTIONS`**; **503 `PUSH_NOT_CONFIGURED`**
 - `POST /api/auth/telegram/link-code` *(Auth required)*
   - Generates a short-lived (15 min) `LINK-<16 hex>` code, or resolves the bot username via Telegram `getMe` when only `TELEGRAM_BOT_TOKEN` is set.
   - **200:** `TelegramLinkCodeResponse` (`{ linkCode, expiresAt, botUsername, deepLinkUrl }`)

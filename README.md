@@ -19,7 +19,7 @@
 - **Vehicle management:** add/edit/delete vehicles, EXIF-stripped photo upload, pause/resume QR with custom message, regenerate QR (invalidates old stickers), per-vehicle privacy toggles.
 - **Public scan flow:** zero-login mobile page, 1-tap alert reasons, optional note, live 3-second polling for owner reply, rate limits (3 alerts / 10 min per IP+QR, global IP cap), 429 cooldown UI.
 - **Two-way replies:** in-app inbox, Telegram quick reply, or secret-token reply link; scanner sees the owner reply live.
-- **Notification channels:** In-app (always available), Telegram Bot (HTML-safe messages), SMTP email. In-app remains the fallback.
+- **Notification channels:** In-app (always available), Telegram Bot (HTML-safe messages), SMTP email, Phone Web Push (100% free forever, installable PWA, lock-screen alerts even when the browser is closed). In-app remains the fallback.
 - **Card Studio:** 3:4 print-ready sticker, high-res PNG export (2160×2880), SVG download, copy scan link, print at 3.75 × 5 in.
 - **Security:** scrypt password hashes, timing-safe secret comparisons, helmet + CORS allowlist, Zod validation, parameterized SQL, ownership-scoped queries, rate limiters, image magic-byte validation and metadata stripping.
 
@@ -68,6 +68,7 @@ Key backend variables:
 - `COOKIE_SECURE` — `true` when served over HTTPS (defaults to true with `NODE_ENV=production`).
 - `TELEGRAM_BOT_TOKEN`, `TELEGRAM_BOT_USERNAME` (optional — auto-discovered via `getMe`), `TELEGRAM_WEBHOOK_SECRET`.
 - `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM`.
+- `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT` — optional Web Push keys. Generate once with `npx web-push generate-vapid-keys` inside `backend/` and paste into `backend/.env` (never commit real keys). `VAPID_SUBJECT` defaults to `mailto:alerts@parkping.local`.
 - `FIREBASE_PROJECT_ID` — enables `/api/auth/firebase-login` (see `FIREBASE_AUTH_SETUP.md`).
 
 Frontend variables:

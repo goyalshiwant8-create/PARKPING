@@ -20,7 +20,7 @@ export type QuickReplyCode =
   | 'moved_already'
   | 'custom';
 
-export type NotificationChannel = 'in_app' | 'telegram' | 'email' | 'sms_stub';
+export type NotificationChannel = 'in_app' | 'telegram' | 'email' | 'push' | 'sms_stub';
 
 export interface ApiErrorResponse {
   error: {
@@ -38,6 +38,7 @@ export interface OwnerProfile {
   telegramLinked: boolean;
   notifyTelegram: boolean;
   notifyEmail: boolean;
+  notifyPush: boolean;
   notifyInApp: boolean;
   createdAt: string;
 }
@@ -166,4 +167,19 @@ export interface TelegramLinkCodeResponse {
   expiresAt: string;
   botUsername: string | null;
   deepLinkUrl: string | null;
+}
+
+/** Response for GET /api/auth/push/public-key. */
+export interface PushPublicKeyResponse {
+  configured: boolean;
+  publicKey: string | null;
+}
+
+/** Browser PushSubscription.toJSON() shape sent to POST /api/auth/push/subscribe. */
+export interface PushSubscriptionPayload {
+  endpoint: string;
+  keys: {
+    p256dh: string;
+    auth: string;
+  };
 }

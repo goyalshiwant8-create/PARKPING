@@ -119,6 +119,7 @@ export const CHANNEL_LABEL: Record<NotificationChannel, string> = {
   in_app: 'In-app',
   telegram: 'Telegram',
   email: 'Email',
+  push: 'Phone push',
   sms_stub: 'SMS',
 };
 

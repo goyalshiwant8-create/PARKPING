@@ -10,6 +10,8 @@ import type {
   OwnerVehicle,
   PublicAlertStatus,
   PublicScanVehicle,
+  PushPublicKeyResponse,
+  PushSubscriptionPayload,
   ReplyToAlertRequest,
   TelegramLinkCodeResponse,
   VehicleQrPayload,
@@ -321,6 +323,7 @@ export interface UpdatePreferencesInput {
   telegramChatId?: string | null;
   notifyTelegram?: boolean;
   notifyEmail?: boolean;
+  notifyPush?: boolean;
   notifyInApp?: boolean;
 }
 
@@ -412,6 +415,31 @@ export const api = {
 
   telegramLinkCode: () =>
     request<TelegramLinkCodeResponse>('/api/auth/telegram/link-code', { method: 'POST' }),
+
+  /* Web Push (100% free forever phone alerts) */
+  getPushPublicKey: () =>
+    request<PushPublicKeyResponse>('/api/auth/push/public-key', { auth: false }),
+
+  subscribePush: (subscription: PushSubscriptionPayload) =>
+    request<{ ok: true; subscription: { id: string; createdAt: string } }>(
+      '/api/auth/push/subscribe',
+      {
+        method: 'POST',
+        body: JSON.stringify(subscription),
+      },
+    ),
+
+  unsubscribePush: (endpoint?: string) =>
+    request<{ ok: true; removed: number }>('/api/auth/push/subscribe', {
+      method: 'DELETE',
+      ...(endpoint ? { body: JSON.stringify({ endpoint }) } : {}),
+    }),
+
+  testPush: () =>
+    request<{ ok: boolean; sent: number; failed: number; removed: number }>(
+      '/api/auth/push/test',
+      { method: 'POST' },
+    ),
 
   /* Vehicles */
   getVehicles: () => request<{ vehicles: OwnerVehicle[] }>('/api/vehicles'),

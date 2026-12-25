@@ -32,7 +32,18 @@ export interface UserRow {
   telegram_chat_id: string | null;
   notify_telegram: number;
   notify_email: number;
+  notify_push: number;
   notify_in_app: number;
+  created_at: string;
+}
+
+export interface PushSubscriptionRow {
+  id: string;
+  user_id: string;
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  user_agent: string | null;
   created_at: string;
 }
 
@@ -108,6 +119,7 @@ const SCHEMA_SQL = `
     telegram_chat_id TEXT,
     notify_telegram INTEGER NOT NULL DEFAULT 1,
     notify_email INTEGER NOT NULL DEFAULT 1,
+    notify_push INTEGER NOT NULL DEFAULT 1,
     notify_in_app INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL
   );
@@ -165,6 +177,18 @@ const SCHEMA_SQL = `
     user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
     expires_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS push_subscriptions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    endpoint TEXT NOT NULL UNIQUE,
+    p256dh TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    user_agent TEXT,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user_id ON push_subscriptions(user_id);
 `;
 
 /** Translates SQLite-style `?` placeholders to PostgreSQL `$1..$n`. */
@@ -304,6 +328,11 @@ class PostgresDatabase implements Database {
     if (!userCols.rows.some((c) => c.column_name === 'firebase_uid')) {
       await this.pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS firebase_uid TEXT');
     }
+    if (!userCols.rows.some((c) => c.column_name === 'notify_push')) {
+      await this.pool.query(
+        'ALTER TABLE users ADD COLUMN IF NOT EXISTS notify_push INTEGER NOT NULL DEFAULT 1'
+      );
+    }
 
     const vehicleCols = await this.pool.query<{ column_name: string }>(
       `SELECT column_name FROM information_schema.columns
@@ -426,6 +455,9 @@ function createSqliteDatabase(dbPath: string): Database {
   if (!userCols.some((c) => c.name === 'firebase_uid')) {
     sqlite.exec('ALTER TABLE users ADD COLUMN firebase_uid TEXT;');
   }
+  if (!userCols.some((c) => c.name === 'notify_push')) {
+    sqlite.exec('ALTER TABLE users ADD COLUMN notify_push INTEGER NOT NULL DEFAULT 1;');
+  }
 
   const vehicleCols = sqlite.prepare('PRAGMA table_info(vehicles)').all() as Array<{
     name: string;
@@ -526,6 +558,7 @@ export function toOwnerProfile(row: UserRow): OwnerProfile {
     telegramLinked: Boolean(row.telegram_chat_id),
     notifyTelegram: row.notify_telegram === 1,
     notifyEmail: row.notify_email === 1,
+    notifyPush: row.notify_push === 1,
     notifyInApp: row.notify_in_app === 1,
     createdAt: row.created_at,
   };

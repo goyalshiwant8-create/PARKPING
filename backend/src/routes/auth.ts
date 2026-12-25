@@ -31,9 +31,17 @@ import {
   resolveTelegramBotUsername,
 } from '../services/telegram.js';
 import {
+  deletePushSubscriptions,
+  isPushConfigured,
+  savePushSubscription,
+  sendPushToUser,
+  TEST_PUSH_PAYLOAD,
+} from '../services/push.js';
+import {
   firebaseLoginSchema,
   handoffStartSchema,
   loginSchema,
+  pushSubscriptionSchema,
   registerSchema,
   updatePreferencesSchema,
 } from '../utils/validate.js';
@@ -568,17 +576,20 @@ export function createAuthRouter(
         data.notifyEmail !== undefined ? (data.notifyEmail ? 1 : 0) : current.notify_email;
       const nextNotifyInApp =
         data.notifyInApp !== undefined ? (data.notifyInApp ? 1 : 0) : current.notify_in_app;
+      const nextNotifyPush =
+        data.notifyPush !== undefined ? (data.notifyPush ? 1 : 0) : current.notify_push;
 
       await db.run(
         `UPDATE users SET
           name = ?, email = ?, telegram_chat_id = ?,
-          notify_telegram = ?, notify_email = ?, notify_in_app = ?
+          notify_telegram = ?, notify_email = ?, notify_push = ?, notify_in_app = ?
         WHERE id = ?`,
         nextName,
         nextEmail,
         nextChatId,
         nextNotifyTelegram,
         nextNotifyEmail,
+        nextNotifyPush,
         nextNotifyInApp,
         current.id
       );
@@ -589,6 +600,107 @@ export function createAuthRouter(
       );
       if (!updated) throw new Error('Could not load updated profile');
       res.status(200).json({ user: toOwnerProfile(updated) });
+    })
+  );
+
+  /* ------------------------------------------------------------------ */
+  /* Web Push (100% free forever phone notifications)                    */
+  /* ------------------------------------------------------------------ */
+
+  // Public VAPID key so the browser can create a PushSubscription.
+  router.get('/push/public-key', (_req: Request, res: Response) => {
+    const configured = isPushConfigured(config);
+    res.status(200).json({
+      configured,
+      publicKey: configured ? config.vapidPublicKey : null,
+    });
+  });
+
+  // Saves (or refreshes) the current browser's PushSubscription for this owner.
+  // Endpoints and keys are never returned to any client.
+  router.post(
+    '/push/subscribe',
+    requireAuth,
+    asyncHandler<AuthenticatedRequest>(async (req: AuthenticatedRequest, res: Response) => {
+      const parsed = pushSubscriptionSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: {
+            code: 'VALIDATION_ERROR',
+            message: parsed.error.issues[0]?.message ?? 'Invalid push subscription payload',
+            details: parsed.error.flatten(),
+          },
+        });
+        return;
+      }
+
+      const saved = await savePushSubscription(
+        db,
+        req.authUser!.id,
+        {
+          endpoint: parsed.data.endpoint,
+          p256dh: parsed.data.keys.p256dh,
+          auth: parsed.data.keys.auth,
+        },
+        req.header('user-agent') ?? null
+      );
+
+      res.status(201).json({
+        ok: true,
+        subscription: { id: saved.id, createdAt: saved.created_at },
+      });
+    })
+  );
+
+  // Removes one device subscription (by endpoint) or all devices for this owner.
+  router.delete(
+    '/push/subscribe',
+    requireAuth,
+    asyncHandler<AuthenticatedRequest>(async (req: AuthenticatedRequest, res: Response) => {
+      const rawBody = req.body as { endpoint?: unknown } | undefined;
+      const bodyEndpoint = typeof rawBody?.endpoint === 'string' ? rawBody.endpoint.trim() : '';
+      const queryEndpoint =
+        typeof req.query.endpoint === 'string' ? req.query.endpoint.trim() : '';
+      const endpoint = bodyEndpoint || queryEndpoint || undefined;
+
+      const removed = await deletePushSubscriptions(db, req.authUser!.id, endpoint);
+      res.status(200).json({ ok: true, removed });
+    })
+  );
+
+  // Sends a sample notification to every saved device for the current owner.
+  router.post(
+    '/push/test',
+    requireAuth,
+    asyncHandler<AuthenticatedRequest>(async (req: AuthenticatedRequest, res: Response) => {
+      if (!isPushConfigured(config)) {
+        res.status(503).json({
+          error: {
+            code: 'PUSH_NOT_CONFIGURED',
+            message:
+              'Push alerts are not configured on the server yet. Add VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY to backend/.env and restart the backend.',
+          },
+        });
+        return;
+      }
+
+      const result = await sendPushToUser(db, config, req.authUser!.id, TEST_PUSH_PAYLOAD);
+      if (result.sent === 0 && result.failed === 0 && result.removed === 0) {
+        res.status(400).json({
+          error: {
+            code: 'NO_PUSH_SUBSCRIPTIONS',
+            message: 'No push-enabled devices saved yet. Enable push alerts on this device first.',
+          },
+        });
+        return;
+      }
+
+      res.status(200).json({
+        ok: result.sent > 0,
+        sent: result.sent,
+        failed: result.failed,
+        removed: result.removed,
+      });
     })
   );
 

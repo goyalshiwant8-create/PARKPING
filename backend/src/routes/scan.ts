@@ -12,6 +12,7 @@ import {
 } from '../db.js';
 import type { NotificationChannel } from '../../../shared/types.js';
 import type { NotificationDispatcher } from '../services/notifications.js';
+import { isPushConfigured } from '../services/push.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { generateOpaqueToken } from '../utils/crypto.js';
 import { SlidingWindowRateLimiter } from '../utils/rateLimit.js';
@@ -169,6 +170,9 @@ export function createScanRouter(
       if (config.smtpHost && owner.notify_email === 1 && owner.email) {
         initialChannels.push('email');
       }
+      if (isPushConfigured(config) && owner.notify_push === 1) {
+        initialChannels.push('push');
+      }
 
       await db.run(
         'UPDATE alerts SET delivery_channels_json = ? WHERE id = ?',
@@ -178,6 +182,7 @@ export function createScanRouter(
 
       // Dispatch notifications asynchronously in the background and update recorded channels once done.
       void dispatcher({
+        db,
         config,
         owner,
         vehicle,

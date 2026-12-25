@@ -93,7 +93,17 @@ export const updatePreferencesSchema = z.object({
     .optional(),
   notifyTelegram: z.boolean().optional(),
   notifyEmail: z.boolean().optional(),
+  notifyPush: z.boolean().optional(),
   notifyInApp: z.boolean().optional(),
+});
+
+export const pushSubscriptionSchema = z.object({
+  endpoint: z.string().trim().url('Invalid push subscription endpoint').max(2048),
+  keys: z.object({
+    p256dh: z.string().trim().min(16, 'Invalid p256dh key').max(512),
+    auth: z.string().trim().min(8, 'Invalid auth secret').max(512),
+  }),
+  expirationTime: z.number().nullable().optional(),
 });
 
 export const createVehicleSchema = z.object({

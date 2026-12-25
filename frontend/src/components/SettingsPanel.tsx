@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Bell,
+  BellRing,
   CheckCircle2,
   Copy,
   ExternalLink,
@@ -16,10 +17,18 @@ import {
   Unlink,
   User,
 } from 'lucide-react';
-import type { TelegramLinkCodeResponse } from '../lib/types';
+import type { PushPublicKeyResponse, TelegramLinkCodeResponse } from '../lib/types';
 import type { UpdatePreferencesInput } from '../lib/api';
-import { api, errorMessage } from '../lib/api';
+import { api, errorMessage, isApiError } from '../lib/api';
 import { copyText, formatDate, formatDateTime } from '../lib/format';
+import {
+  disablePushAlerts,
+  enablePushAlerts,
+  isPushEnabledForUser,
+  isPushSupported,
+  needsIOSInstall,
+  rememberPushOwner,
+} from '../lib/push';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import {
@@ -41,10 +50,19 @@ export function SettingsPanel() {
   const [telegramChatId, setTelegramChatId] = useState('');
   const [notifyTelegram, setNotifyTelegram] = useState(false);
   const [notifyEmail, setNotifyEmail] = useState(false);
+  const [notifyPush, setNotifyPush] = useState(true);
   const [notifyInApp, setNotifyInApp] = useState(true);
 
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+
+  const [pushSupported, setPushSupported] = useState(true);
+  const [pushConfig, setPushConfig] = useState<PushPublicKeyResponse | null>(null);
+  const [pushConfigError, setPushConfigError] = useState(false);
+  const [pushEnabled, setPushEnabled] = useState(false);
+  const [pushBusy, setPushBusy] = useState<'enabling' | 'disabling' | 'testing' | null>(null);
+  const [pushError, setPushError] = useState<string | null>(null);
+  const userId = user?.id;
 
   const [linkCode, setLinkCode] = useState<TelegramLinkCodeResponse | null>(null);
   const [linking, setLinking] = useState(false);
@@ -69,6 +87,40 @@ export function SettingsPanel() {
     };
   }, [linkCode, refreshUser, user?.telegramLinked]);
 
+  // Detect Web Push capability, server VAPID config, and whether this device
+  // already has an active subscription for the signed-in owner.
+  useEffect(() => {
+    if (!userId) return;
+    let cancelled = false;
+    const supported = isPushSupported();
+    setPushSupported(supported);
+
+    void api
+      .getPushPublicKey()
+      .then((response) => {
+        if (cancelled) return;
+        setPushConfig(response);
+        setPushConfigError(false);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setPushConfig({ configured: false, publicKey: null });
+        setPushConfigError(true);
+      });
+
+    if (supported) {
+      void isPushEnabledForUser(userId).then((enabled) => {
+        if (!cancelled) setPushEnabled(enabled);
+      });
+    } else {
+      setPushEnabled(false);
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [userId]);
+
   const [logoutOpen, setLogoutOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
 
@@ -79,8 +131,11 @@ export function SettingsPanel() {
     setTelegramChatId('');
     setNotifyTelegram(user.notifyTelegram);
     setNotifyEmail(user.notifyEmail);
+    setNotifyPush(user.notifyPush);
     setNotifyInApp(user.notifyInApp);
   }, [user]);
+
+  const isIOSInstallNoteVisible = needsIOSInstall();
 
   const handleSave = async () => {
     if (!name.trim() || name.trim().length < 2) {
@@ -104,6 +159,7 @@ export function SettingsPanel() {
       name: name.trim(),
       notifyTelegram,
       notifyEmail,
+      notifyPush,
       notifyInApp,
     };
     if (trimmedEmail) payload.email = trimmedEmail;
@@ -184,6 +240,79 @@ export function SettingsPanel() {
       setLinkError(errorMessage(error, 'Could not unlink Telegram.'));
     } finally {
       setUnlinking(false);
+    }
+  };
+
+  const handleEnablePush = async () => {
+    if (!user) return;
+    setPushBusy('enabling');
+    setPushError(null);
+    try {
+      await enablePushAlerts();
+      rememberPushOwner(user.id);
+      setPushEnabled(true);
+      if (!user.notifyPush) {
+        try {
+          const response = await api.updatePreferences({ notifyPush: true });
+          updateUser(response.user);
+          setNotifyPush(true);
+        } catch {
+          /* Subscription is stored; the owner can still flip the toggle and save. */
+        }
+      }
+      toast('Phone push alerts enabled on this device!', 'success');
+    } catch (error) {
+      setPushError(errorMessage(error, 'Could not enable push alerts on this device.'));
+    } finally {
+      setPushBusy(null);
+    }
+  };
+
+  const handleDisablePush = async () => {
+    setPushBusy('disabling');
+    setPushError(null);
+    try {
+      await disablePushAlerts();
+      setPushEnabled(false);
+      toast('Push alerts disabled on this device.', 'success');
+    } catch (error) {
+      setPushError(errorMessage(error, 'Could not disable push alerts on this device.'));
+    } finally {
+      setPushBusy(null);
+    }
+  };
+
+  const handleTestPush = async () => {
+    setPushBusy('testing');
+    setPushError(null);
+    try {
+      const result = await api.testPush();
+      if (result.sent > 0) {
+        toast('Test alert sent — check your lock screen!', 'success');
+        return;
+      }
+      if (result.removed > 0) {
+        // The push service reported this subscription as expired and the server pruned it.
+        rememberPushOwner(null);
+        setPushEnabled(false);
+        setPushError(
+          'This device’s push subscription expired. Tap “Enable push alerts” to reconnect it.',
+        );
+        return;
+      }
+      setPushError('The test alert could not be delivered right now. Please try again in a moment.');
+    } catch (error) {
+      if (isApiError(error) && error.code === 'NO_PUSH_SUBSCRIPTIONS') {
+        rememberPushOwner(null);
+        setPushEnabled(false);
+        setPushError(
+          'No saved push device was found for this account. Tap “Enable push alerts” to reconnect this device.',
+        );
+        return;
+      }
+      setPushError(errorMessage(error, 'Could not send a test push alert.'));
+    } finally {
+      setPushBusy(null);
     }
   };
 
@@ -280,6 +409,13 @@ export function SettingsPanel() {
                   : 'Add an email above to receive email alerts.'
               }
             />
+            <div className="h-px bg-ink/[0.07]" />
+            <Toggle
+              checked={notifyPush}
+              onChange={setNotifyPush}
+              label="Phone push alerts (free)"
+              description="Lock-screen alerts on this device, even when ParkPing is closed. Enable push below."
+            />
           </div>
 
           {formError ? (
@@ -296,6 +432,116 @@ export function SettingsPanel() {
             <Button onClick={handleSave} loading={saving}>
               Save preferences
             </Button>
+          </div>
+        </section>
+
+        <section className="rounded-3xl border border-ink/10 bg-white p-5 shadow-card sm:p-6">
+          <div className="flex items-start gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-lime/40 text-pine">
+              <BellRing className="h-5 w-5" aria-hidden="true" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="font-display text-lg font-bold text-ink">
+                  Phone push alerts (Free)
+                </h2>
+                {pushEnabled ? (
+                  <Badge tone="success" dot>
+                    Enabled
+                  </Badge>
+                ) : (
+                  <Badge tone="neutral">Not enabled</Badge>
+                )}
+              </div>
+              <p className="mt-1 text-xs leading-5 text-ink-muted">
+                100% free forever lock-screen alerts, even when the browser is closed. Install
+                ParkPing as an app straight from your browser — no app store needed.
+              </p>
+
+              {isIOSInstallNoteVisible ? (
+                <div className="mt-4 rounded-2xl border border-amber/25 bg-amber-soft/70 px-3.5 py-3 text-[11px] leading-5 text-[#8A5B0A]">
+                  On iPhone, tap <strong>Share → Add to Home Screen</strong> first to enable push
+                  notifications.
+                </div>
+              ) : null}
+
+              {!pushSupported ? (
+                <p className="mt-3 text-xs leading-5 text-ink-muted">
+                  This browser does not support Web Push. Try Chrome, Edge, or Firefox — or install
+                  ParkPing on your phone from your browser menu.
+                </p>
+              ) : null}
+
+              {pushSupported && pushConfig && !pushConfig.configured ? (
+                <div className="mt-4 rounded-2xl border border-ink/10 bg-cream/70 px-3.5 py-3 text-[11px] leading-5 text-ink-muted">
+                  Push alerts are not configured on the server yet. Add{' '}
+                  <code className="font-mono">VAPID_PUBLIC_KEY</code> and{' '}
+                  <code className="font-mono">VAPID_PRIVATE_KEY</code> to{' '}
+                  <code className="font-mono">backend/.env</code> (run{' '}
+                  <code className="font-mono">npx web-push generate-vapid-keys</code> once), then
+                  restart the backend.
+                </div>
+              ) : null}
+
+              {pushConfigError ? (
+                <p className="mt-3 text-xs font-medium text-coral">
+                  Could not check whether push alerts are configured on the server.
+                </p>
+              ) : null}
+
+              {pushError ? (
+                <p className="mt-3 text-xs font-medium text-coral">{pushError}</p>
+              ) : null}
+
+              <div className="mt-4 flex flex-wrap items-center gap-2">
+                {pushEnabled ? (
+                  <>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      leftIcon={Send}
+                      loading={pushBusy === 'testing'}
+                      disabled={pushBusy !== null || !pushConfig?.configured}
+                      onClick={handleTestPush}
+                    >
+                      Send test alert
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      leftIcon={Unlink}
+                      loading={pushBusy === 'disabling'}
+                      disabled={pushBusy !== null}
+                      className="text-coral hover:bg-coral-soft"
+                      onClick={handleDisablePush}
+                    >
+                      Disable on this device
+                    </Button>
+                  </>
+                ) : (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    leftIcon={BellRing}
+                    loading={pushBusy === 'enabling'}
+                    disabled={
+                      pushBusy !== null ||
+                      !pushSupported ||
+                      isIOSInstallNoteVisible ||
+                      !pushConfig?.configured
+                    }
+                    onClick={handleEnablePush}
+                  >
+                    Enable push alerts
+                  </Button>
+                )}
+                <span className="text-[11px] text-ink-muted">
+                  {pushEnabled
+                    ? 'Alerts arrive on this device even when the browser is closed.'
+                    : 'Free forever. No paid push service required.'}
+                </span>
+              </div>
+            </div>
           </div>
         </section>
 
