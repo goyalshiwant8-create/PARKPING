@@ -7,6 +7,7 @@ import {
   Camera,
   CheckCircle2,
   Clock3,
+  ExternalLink,
   Loader2,
   LocateFixed,
   Lock,
@@ -160,6 +161,13 @@ export default function ScanPage() {
   const [activeAlert, setActiveAlert] = useState<StoredAlert | null>(null);
   const [alertStatus, setAlertStatus] = useState<PublicAlertStatus | null>(null);
   const [pollError, setPollError] = useState<string | null>(null);
+
+  const isAndroid =
+    typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent || '');
+  const chromeIntentUrl =
+    isAndroid && typeof window !== 'undefined'
+      ? `intent://${window.location.host}${window.location.pathname}${window.location.search}#Intent;scheme=https;package=com.android.chrome;end`
+      : null;
 
   const reasons = useMemo(() => getPresetReasons(vehicle?.presetReasons), [vehicle?.presetReasons]);
   const VehicleIcon = vehicleIcon(vehicle?.vehicleType ?? 'car');
@@ -890,15 +898,32 @@ export default function ScanPage() {
                                 ? 'You must be near the parked vehicle to send an alert.'
                                 : 'We could not verify your location.')}
                           </p>
-                          <button
-                            type="button"
-                            disabled={sending}
-                            onClick={handleUseCameraFallback}
-                            className="mt-2 inline-flex min-h-[38px] items-center gap-1.5 rounded-full bg-pine px-3.5 py-1.5 text-[11px] font-bold text-cream transition hover:bg-pine-dark disabled:opacity-50"
-                          >
-                            <Camera className="h-3.5 w-3.5" aria-hidden="true" />
-                            Use Live Camera Instead
-                          </button>
+                          {gpsState === 'error' && isAndroid ? (
+                            <p className="mt-1 text-[11px] leading-4 text-[#A83A24]/90">
+                              If you opened this from your Camera QR scanner, tap{' '}
+                              <strong>Open in Chrome</strong> or use the live camera below.
+                            </p>
+                          ) : null}
+                          <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={sending}
+                              onClick={handleUseCameraFallback}
+                              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-full bg-pine px-3.5 py-1.5 text-[11px] font-bold text-cream transition hover:bg-pine-dark disabled:opacity-50"
+                            >
+                              <Camera className="h-3.5 w-3.5" aria-hidden="true" />
+                              Use Live Camera Instead
+                            </button>
+                            {gpsState === 'error' && chromeIntentUrl ? (
+                              <a
+                                href={chromeIntentUrl}
+                                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-full border border-pine/25 bg-white px-3.5 py-1.5 text-[11px] font-bold text-pine transition hover:border-pine/45"
+                              >
+                                <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                                Open in Chrome
+                              </a>
+                            ) : null}
+                          </div>
                         </div>
                       ) : (
                         <button
