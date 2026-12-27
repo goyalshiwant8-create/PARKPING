@@ -6,6 +6,7 @@ import express, { type Express, type NextFunction, type Request, type Response }
 import helmet from 'helmet';
 import { loadConfig, type AppConfig } from './config.js';
 import {
+  cleanupExpiredVerificationData,
   isDatabaseUnavailable,
   isUniqueViolation,
   openDatabase,
@@ -44,6 +45,16 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     dbPath: config.dbPath,
   });
   const dispatcher = options.notificationDispatcher ?? defaultNotificationDispatcher;
+
+  // Purge expired live-camera proofs and scanner mutes on startup and hourly.
+  const runVerificationCleanup = (): void => {
+    void cleanupExpiredVerificationData(db).catch((err) => {
+      console.error('[ParkPing] Verification cleanup failed:', err);
+    });
+  };
+  runVerificationCleanup();
+  const verificationCleanupTimer = setInterval(runVerificationCleanup, 60 * 60 * 1000);
+  verificationCleanupTimer.unref?.();
 
   fs.mkdirSync(config.uploadDir, { recursive: true });
 
@@ -229,6 +240,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     db,
     config,
     close: async () => {
+      clearInterval(verificationCleanupTimer);
       authLimiter.dispose();
       scanLimiter.dispose();
       globalIpLimiter.dispose();

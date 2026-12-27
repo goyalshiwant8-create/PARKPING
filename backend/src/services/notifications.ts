@@ -24,6 +24,23 @@ function getReasonText(code: AlertRow['reason_code']): string {
   return found ? found.label : 'Parking alert';
 }
 
+/** Owner-facing anti-fake trust badge for Telegram, Email and Web Push. */
+export function getVerificationBadge(
+  alert: Pick<AlertRow, 'verification_type' | 'distance_meters'>
+): string | null {
+  if (alert.verification_type === 'gps_verified') {
+    const distance = alert.distance_meters;
+    if (distance !== null && distance !== undefined && Number.isFinite(Number(distance))) {
+      return `Verified Nearby (${Math.max(0, Math.round(Number(distance)))}m)`;
+    }
+    return 'Verified Nearby';
+  }
+  if (alert.verification_type === 'live_camera') {
+    return 'Live Camera Verified';
+  }
+  return null;
+}
+
 function escapeHtml(text: string): string {
   return text
     .replaceAll('&', '&amp;')
@@ -46,6 +63,7 @@ export const defaultNotificationDispatcher: NotificationDispatcher = async ({
   }
 
   const reasonLabel = getReasonText(alert.reason_code);
+  const verificationBadge = getVerificationBadge(alert);
   const replyUrl = `${config.frontendOrigin.replace(/\/$/, '')}/reply?alertId=${encodeURIComponent(
     alert.id
   )}&token=${encodeURIComponent(alert.owner_reply_token)}`;
@@ -68,6 +86,7 @@ export const defaultNotificationDispatcher: NotificationDispatcher = async ({
             vehicleLabel: vehicle.vehicle_label,
             message: alert.message,
             scannerHint: alert.scanner_hint,
+            verificationBadge,
           })
         ).catch((err) => {
           console.error('[ParkPing] Web Push dispatch failed:', err);
@@ -84,6 +103,7 @@ export const defaultNotificationDispatcher: NotificationDispatcher = async ({
       `Vehicle: <b>${escapeHtml(vehicle.vehicle_label)}</b> (${escapeHtml(masked)})`,
       `Reason: ${escapeHtml(reasonLabel)}`,
     ];
+    if (verificationBadge) lines.push(`Verification: <b>${escapeHtml(verificationBadge)}</b>`);
     if (alert.message) lines.push(`Note: "${escapeHtml(alert.message)}"`);
     if (alert.scanner_hint) lines.push(`Info: ${escapeHtml(alert.scanner_hint)}`);
     lines.push('', `Quick Reply (no number shared): ${escapeHtml(replyUrl)}`);
@@ -114,6 +134,9 @@ export const defaultNotificationDispatcher: NotificationDispatcher = async ({
 
       const safeVehicle = escapeHtml(vehicle.vehicle_label);
       const safeReason = escapeHtml(reasonLabel);
+      const safeVerification = verificationBadge
+        ? `<p><strong>Verification:</strong> ${escapeHtml(verificationBadge)}</p>`
+        : '';
       const safeMsg = alert.message ? `<p><strong>Message:</strong> ${escapeHtml(alert.message)}</p>` : '';
       const safeHint = alert.scanner_hint
         ? `<p><strong>Hint:</strong> ${escapeHtml(alert.scanner_hint)}</p>`
@@ -127,6 +150,7 @@ export const defaultNotificationDispatcher: NotificationDispatcher = async ({
         text: [
           `ParkPing Alert for ${vehicle.vehicle_label} (${masked})`,
           `Reason: ${reasonLabel}`,
+          verificationBadge ? `Verification: ${verificationBadge}` : '',
           alert.message ? `Message: ${alert.message}` : '',
           alert.scanner_hint ? `Hint: ${alert.scanner_hint}` : '',
           `Send a 1-tap reply (your contact stays hidden): ${replyUrl}`,
@@ -138,6 +162,7 @@ export const defaultNotificationDispatcher: NotificationDispatcher = async ({
             <h2>ParkPing Parking Alert</h2>
             <p><strong>Vehicle:</strong> ${safeVehicle} (${escapeHtml(masked)})</p>
             <p><strong>Reason:</strong> ${safeReason}</p>
+            ${safeVerification}
             ${safeMsg}
             ${safeHint}
             <p style="margin-top: 20px;">

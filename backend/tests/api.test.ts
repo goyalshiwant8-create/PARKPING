@@ -202,6 +202,58 @@ describe('ParkPing Backend Privacy & API Suite', () => {
     assert.equal(scanBody.displayPlate, 'DL •• •• 1234');
     assert.equal(scanBody.ownerDisplayName, null);
     assert.equal(scanBody.isActive, true);
+    assert.equal(
+      (scanBody as unknown as { requiresLocationMatch: boolean }).requiresLocationMatch,
+      false
+    );
+
+    // Save a private parking spot: owner sees coordinates/note, public never does.
+    const spotLat = 28.6139;
+    const spotLng = 77.209;
+    const spotNote = 'Basement B2, Pillar 14';
+    const saveSpotRes = await fetch(
+      `${harness.baseUrl}/api/vehicles/${vehicle.id}/parking-spot`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${ownerToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ lat: spotLat, lng: spotLng, note: spotNote }),
+      }
+    );
+    assert.equal(saveSpotRes.status, 200);
+    const saveSpotBody = (await saveSpotRes.json()) as {
+      vehicle: {
+        parkingSpot: { lat: number; lng: number; note: string | null; savedAt: string } | null;
+      };
+    };
+    assert.equal(saveSpotBody.vehicle.parkingSpot?.lat, spotLat);
+    assert.equal(saveSpotBody.vehicle.parkingSpot?.lng, spotLng);
+    assert.equal(saveSpotBody.vehicle.parkingSpot?.note, spotNote);
+    assert.ok(saveSpotBody.vehicle.parkingSpot?.savedAt);
+
+    const spotScanRes = await fetch(`${harness.baseUrl}/api/scan/${vehicle.qrToken}`);
+    const spotScanText = await spotScanRes.text();
+    assert.equal(spotScanRes.status, 200);
+    const spotScanBody = JSON.parse(spotScanText) as { requiresLocationMatch: boolean };
+    assert.equal(spotScanBody.requiresLocationMatch, true);
+    for (const secret of [
+      String(spotLat),
+      String(spotLng),
+      spotNote,
+      'Basement',
+      'parked_lat',
+      'parked_lng',
+      'parked_note',
+      'parked_at',
+    ]) {
+      assert.equal(
+        spotScanText.includes(secret),
+        false,
+        `public scan leaked parking spot field ${secret}`
+      );
+    }
 
     // Enable showOwnerFirstName -> ONLY first name allowed
     const patchRes = await fetch(`${harness.baseUrl}/api/vehicles/${vehicle.id}`, {
@@ -248,7 +300,9 @@ describe('ParkPing Backend Privacy & API Suite', () => {
       body: JSON.stringify({ isActive: true, pausedMessage: null }),
     });
 
-    // Send anonymous alert
+    // Send anonymous alert from a scanner within 200m of the saved spot.
+    const nearSpotLat = spotLat + 0.00045; // ~50m north
+    const nearSpotLng = spotLng + 0.00045; // ~44m east
     const alertRes = await fetch(`${harness.baseUrl}/api/scan/${vehicle.qrToken}/alert`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -256,17 +310,52 @@ describe('ParkPing Backend Privacy & API Suite', () => {
         reasonCode: 'blocking_exit',
         message: 'Need to leave for office, please move',
         scannerHint: 'Silver Honda behind you',
+        scannerLat: nearSpotLat,
+        scannerLng: nearSpotLng,
       }),
     });
     assert.equal(alertRes.status, 201);
     const alertText = await alertRes.text();
     assert.equal(alertText.includes('9876543210'), false);
+    for (const secret of [spotNote, String(spotLat), String(spotLng), 'scannerHash']) {
+      assert.equal(alertText.includes(secret), false, `alert response leaked ${secret}`);
+    }
     const alertJson = JSON.parse(alertText) as {
       alertId: string;
       scannerViewToken: string;
       status: string;
     };
     assert.equal(alertJson.status, 'sent');
+
+    // Owner inbox exposes verification metadata without leaking raw scanner hash or spot.
+    const alertsRes = await fetch(`${harness.baseUrl}/api/alerts`, {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    assert.equal(alertsRes.status, 200);
+    const alertsText = await alertsRes.text();
+    assert.equal(alertsText.includes(spotNote), false);
+    assert.equal(alertsText.includes('scanner_hash'), false);
+    const alertsJson = JSON.parse(alertsText) as {
+      alerts: Array<{
+        id: string;
+        verificationType: string | null;
+        distanceMeters: number | null;
+        hasProof: boolean;
+        isScannerMuted: boolean;
+        scannerHash?: unknown;
+      }>;
+    };
+    const ownerAlert = alertsJson.alerts.find((item) => item.id === alertJson.alertId);
+    assert.ok(ownerAlert);
+    assert.equal(ownerAlert.verificationType, 'gps_verified');
+    assert.ok(
+      typeof ownerAlert.distanceMeters === 'number' &&
+        ownerAlert.distanceMeters >= 0 &&
+        ownerAlert.distanceMeters <= 200
+    );
+    assert.equal(ownerAlert.hasProof, false);
+    assert.equal(ownerAlert.isScannerMuted, false);
+    assert.equal('scannerHash' in ownerAlert, false);
 
     // Poll without viewToken -> 403
     const forbiddenPoll = await fetch(
@@ -338,23 +427,31 @@ describe('ParkPing Backend Privacy & API Suite', () => {
     assert.equal(liveStatus.status, 'replied');
     assert.equal(liveStatus.ownerReplyText, 'Coming in 2 minutes!');
 
-    // Rate limit enforcement after 3 alerts within window
-    await fetch(`${harness.baseUrl}/api/scan/${vehicle.qrToken}/alert`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ reasonCode: 'lights_on' }),
-    });
-    await fetch(`${harness.baseUrl}/api/scan/${vehicle.qrToken}/alert`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ reasonCode: 'other', message: 'Check tyre' }),
-    });
+    // Rate limit enforcement after 3 alerts within window (distinct scanners via UA).
+    const nearSpot = { scannerLat: nearSpotLat, scannerLng: nearSpotLng };
+    for (const [suffix, reasonCode, extra] of [
+      ['2', 'lights_on', {}],
+      ['3', 'other', { message: 'Check tyre' }],
+    ] as const) {
+      const accepted = await fetch(`${harness.baseUrl}/api/scan/${vehicle.qrToken}/alert`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': `ParkPingTest-Scanner-${suffix}`,
+        },
+        body: JSON.stringify({ reasonCode, ...nearSpot, ...extra }),
+      });
+      assert.equal(accepted.status, 201, `scanner ${suffix} should be accepted`);
+    }
     const fourthAlert = await fetch(
       `${harness.baseUrl}/api/scan/${vehicle.qrToken}/alert`,
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ reasonCode: 'blocking_exit' }),
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': 'ParkPingTest-Scanner-4',
+        },
+        body: JSON.stringify({ reasonCode: 'blocking_exit', ...nearSpot }),
       }
     );
     assert.equal(fourthAlert.status, 429);
@@ -465,8 +562,16 @@ describe('ParkPing Backend Privacy & API Suite', () => {
 
     const okRes = await fetch(`${harness.baseUrl}/api/scan/${qrToken}/alert`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ reasonCode: 'lights_on' }),
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': 'ParkPingTest-Scanner-Final',
+      },
+      body: JSON.stringify({
+        reasonCode: 'lights_on',
+        // Vehicle still has the saved spot from the earlier privacy test.
+        scannerLat: 28.6139,
+        scannerLng: 77.209,
+      }),
     });
     assert.equal(okRes.status, 201);
   });

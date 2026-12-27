@@ -5,6 +5,8 @@ import sharp from 'sharp';
 
 const ALLOWED_IMAGE_FORMATS = new Set(['jpeg', 'png', 'webp', 'heif', 'avif']);
 export const MAX_PHOTO_BYTES = 5 * 1024 * 1024; // 5 MB
+export const MAX_PROOF_BYTES = 500 * 1024; // 500 KB
+export const MAX_PROOF_DIMENSION = 1080;
 
 export class InvalidImageError extends Error {
   constructor(message: string) {
@@ -61,6 +63,77 @@ export async function sanitizeVehiclePhoto(buffer: Buffer): Promise<SanitizedVeh
   const dataUrl = `data:image/webp;base64,${sanitizedBuffer.toString('base64')}`;
 
   return { filename, dataUrl, buffer: sanitizedBuffer };
+}
+
+export interface SanitizedProofPhoto {
+  dataUrl: string;
+  buffer: Buffer;
+  mimeType: 'image/webp';
+}
+
+/**
+ * Server-side anti-fake live camera proof sanitizer:
+ * - rejects anything that is not a decodable image
+ * - rotates according to EXIF orientation, then strips ALL EXIF/GPS metadata
+ * - caps dimensions at 1080px and encodes to WebP
+ * - guarantees output is <= 500 KB (never trusts the client's encoding)
+ */
+export async function sanitizeProofPhoto(buffer: Buffer): Promise<SanitizedProofPhoto> {
+  if (!buffer || buffer.length === 0) {
+    throw new InvalidImageError('Proof photo is empty');
+  }
+  if (buffer.length > MAX_PROOF_BYTES) {
+    throw new InvalidImageError('Proof photo is too large');
+  }
+
+  let metadata: sharp.Metadata;
+  try {
+    metadata = await sharp(buffer, { limitInputPixels: 40_000_000 }).metadata();
+  } catch {
+    throw new InvalidImageError('Proof must be a valid image (JPG, PNG, or WebP)');
+  }
+
+  if (!metadata.format || !ALLOWED_IMAGE_FORMATS.has(metadata.format)) {
+    throw new InvalidImageError('Proof must be a valid image (JPG, PNG, or WebP)');
+  }
+
+  const encode = async (maxDimension: number, quality: number): Promise<Buffer> =>
+    sharp(buffer, { limitInputPixels: 40_000_000 })
+      .rotate()
+      .resize({
+        width: maxDimension,
+        height: maxDimension,
+        fit: 'inside',
+        withoutEnlargement: true,
+      })
+      // Deliberately never calls withMetadata(): EXIF, GPS and camera tags are dropped.
+      .webp({ quality })
+      .toBuffer();
+
+  let output: Buffer | null = null;
+  for (const quality of [78, 70, 62, 54, 46, 38]) {
+    const candidate = await encode(MAX_PROOF_DIMENSION, quality);
+    output = candidate;
+    if (candidate.length <= MAX_PROOF_BYTES) break;
+  }
+
+  if (!output || output.length > MAX_PROOF_BYTES) {
+    for (const dimension of [900, 720, 540]) {
+      const candidate = await encode(dimension, 40);
+      output = candidate;
+      if (candidate.length <= MAX_PROOF_BYTES) break;
+    }
+  }
+
+  if (!output || output.length > MAX_PROOF_BYTES) {
+    throw new InvalidImageError('Proof photo could not be compressed under 500 KB');
+  }
+
+  return {
+    dataUrl: `data:image/webp;base64,${output.toString('base64')}`,
+    buffer: output,
+    mimeType: 'image/webp',
+  };
 }
 
 export function parseImageDataUrl(

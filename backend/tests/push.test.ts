@@ -4,6 +4,7 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import sharp from 'sharp';
 import * as webpush from 'web-push';
 import { createApp, type AppInstance } from '../src/app.js';
 import type { AlertRow, PushSubscriptionRow, UserRow, VehicleRow } from '../src/db.js';
@@ -139,6 +140,26 @@ function fakeKeys(secret: string): { p256dh: string; auth: string } {
     p256dh: `${secret}_P256DH_KEY_MATERIAL_0123456789abcdef`,
     auth: `${secret}_AUTH_SECRET_0123456789`,
   };
+}
+
+/** Builds a multipart scan alert payload with a real sanitizable JPEG proof. */
+async function createProofAlertForm(fields: Record<string, string>): Promise<FormData> {
+  const jpeg = await sharp({
+    create: {
+      width: 320,
+      height: 240,
+      channels: 3,
+      background: { r: 120, g: 140, b: 160 },
+    },
+  })
+    .jpeg({ quality: 80 })
+    .toBuffer();
+  const form = new FormData();
+  for (const [key, value] of Object.entries(fields)) {
+    form.set(key, value);
+  }
+  form.set('proof', new Blob([new Uint8Array(jpeg)], { type: 'image/jpeg' }), 'live-proof.jpg');
+  return form;
 }
 
 describe('ParkPing Web Push', () => {
@@ -392,7 +413,11 @@ describe('ParkPing Web Push', () => {
     // and never leaks owner PII or push subscription secrets.
     const alertRes = await requestJson(`${harness.baseUrl}/api/scan/${vehicleQrToken}/alert`, {
       method: 'POST',
-      body: JSON.stringify({ reasonCode: 'blocking_exit', message: 'Please move the car' }),
+      headers: { 'User-Agent': 'PushTest-Scanner-1' },
+      body: await createProofAlertForm({
+        reasonCode: 'blocking_exit',
+        message: 'Please move the car',
+      }),
     });
     assert.equal(alertRes.status, 201);
     assert.ok(alertRes.json.deliveryChannels.includes('in_app'));
@@ -518,7 +543,8 @@ describe('ParkPing Web Push', () => {
 
     const alertRes = await requestJson(`${harness.baseUrl}/api/scan/${vehicleQrToken}/alert`, {
       method: 'POST',
-      body: JSON.stringify({
+      headers: { 'User-Agent': 'PushTest-Scanner-3' },
+      body: await createProofAlertForm({
         reasonCode: 'lights_on',
         message: 'Lights are still on',
         scannerHint: 'Near the gate',
@@ -565,6 +591,7 @@ describe('ParkPing Web Push', () => {
         assert.ok(payload.body.includes(vehicle!.public_tag));
         assert.ok(payload.body.includes('Lights are still on'));
         assert.ok(payload.body.includes('Near the gate'));
+        assert.ok(payload.body.includes('Live Camera Verified'));
         assert.equal(
           payload.url,
           `/reply?alertId=${encodeURIComponent(alert!.id)}&token=${encodeURIComponent(

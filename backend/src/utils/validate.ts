@@ -140,6 +140,25 @@ export const updateVehicleSchema = z.object({
   pausedMessage: z.string().trim().max(200).nullable().optional(),
 });
 
+export const saveParkingSpotSchema = z.object({
+  lat: z
+    .number({ invalid_type_error: 'Latitude must be a number' })
+    .finite('Latitude must be finite')
+    .min(-90, 'Latitude must be between -90 and 90')
+    .max(90, 'Latitude must be between -90 and 90'),
+  lng: z
+    .number({ invalid_type_error: 'Longitude must be a number' })
+    .finite('Longitude must be finite')
+    .min(-180, 'Longitude must be between -180 and 180')
+    .max(180, 'Longitude must be between -180 and 180'),
+  note: z
+    .string()
+    .trim()
+    .max(120, 'Note cannot exceed 120 characters')
+    .nullable()
+    .optional(),
+});
+
 export const createScanAlertSchema = z.object({
   reasonCode: z.enum(ALERT_REASON_CODES),
   message: z

@@ -22,6 +22,7 @@ import {
 import {
   createVehicleSchema,
   parseFormBoolean,
+  saveParkingSpotSchema,
   updateVehicleSchema,
 } from '../utils/validate.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
@@ -320,6 +321,81 @@ export function createVehiclesRouter(db: Database, config: AppConfig): Router {
         req.authUser!.id
       );
       await deleteVehiclePhotoFile(config.uploadDir, existing.photo_filename);
+
+      const updated = await getOwnedVehicle(db, existing.id, req.authUser!.id);
+      if (!updated) throw new Error('Could not load updated vehicle');
+      res.status(200).json({ vehicle: toOwnerVehicle(updated) });
+    })
+  );
+
+  router.post(
+    '/:id/parking-spot',
+    asyncHandler<AuthenticatedRequest>(async (req, res) => {
+      const existing = await getOwnedVehicle(db, String(req.params.id), req.authUser!.id);
+      if (!existing) {
+        res.status(404).json({
+          error: { code: 'NOT_FOUND', message: 'Vehicle not found' },
+        });
+        return;
+      }
+
+      const parsed = saveParkingSpotSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          error: {
+            code: 'VALIDATION_ERROR',
+            message: parsed.error.issues[0]?.message ?? 'Invalid parking spot',
+            details: parsed.error.flatten(),
+          },
+        });
+        return;
+      }
+
+      const note =
+        typeof parsed.data.note === 'string' && parsed.data.note.length > 0
+          ? parsed.data.note
+          : null;
+      const now = new Date().toISOString();
+      await db.run(
+        `UPDATE vehicles SET
+          parked_lat = ?, parked_lng = ?, parked_note = ?, parked_at = ?, updated_at = ?
+         WHERE id = ? AND user_id = ?`,
+        parsed.data.lat,
+        parsed.data.lng,
+        note,
+        now,
+        now,
+        existing.id,
+        req.authUser!.id
+      );
+
+      const updated = await getOwnedVehicle(db, existing.id, req.authUser!.id);
+      if (!updated) throw new Error('Could not load updated vehicle');
+      res.status(200).json({ vehicle: toOwnerVehicle(updated) });
+    })
+  );
+
+  router.delete(
+    '/:id/parking-spot',
+    asyncHandler<AuthenticatedRequest>(async (req, res) => {
+      const existing = await getOwnedVehicle(db, String(req.params.id), req.authUser!.id);
+      if (!existing) {
+        res.status(404).json({
+          error: { code: 'NOT_FOUND', message: 'Vehicle not found' },
+        });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      await db.run(
+        `UPDATE vehicles SET
+          parked_lat = NULL, parked_lng = NULL, parked_note = NULL, parked_at = NULL,
+          updated_at = ?
+         WHERE id = ? AND user_id = ?`,
+        now,
+        existing.id,
+        req.authUser!.id
+      );
 
       const updated = await getOwnedVehicle(db, existing.id, req.authUser!.id);
       if (!updated) throw new Error('Could not load updated vehicle');

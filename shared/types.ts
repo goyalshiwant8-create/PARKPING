@@ -48,6 +48,13 @@ export interface AuthSuccessResponse {
   user: OwnerProfile;
 }
 
+export interface ParkingSpot {
+  lat: number;
+  lng: number;
+  note: string | null;
+  savedAt: string;
+}
+
 export interface OwnerVehicle {
   id: string;
   publicTag: string;
@@ -62,6 +69,7 @@ export interface OwnerVehicle {
   showFullPlate: boolean;
   isActive: boolean;
   pausedMessage: string | null;
+  parkingSpot: ParkingSpot | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -91,6 +99,8 @@ export interface PublicScanVehicle {
   photoUrl: string | null;
   isActive: boolean;
   pausedMessage: string | null;
+  /** True when the owner saved a parking spot; coordinates are never exposed publicly. */
+  requiresLocationMatch: boolean;
   presetReasons: PresetReasonOption[];
 }
 
@@ -98,6 +108,8 @@ export interface CreateScanAlertRequest {
   reasonCode: AlertReasonCode;
   message?: string;
   scannerHint?: string;
+  scannerLat?: number;
+  scannerLng?: number;
 }
 
 export interface CreateScanAlertResponse {
@@ -118,6 +130,8 @@ export interface PublicAlertStatus {
   repliedAt: string | null;
 }
 
+export type AlertVerificationType = 'gps_verified' | 'live_camera';
+
 export interface OwnerAlertItem {
   id: string;
   vehicleId: string;
@@ -131,8 +145,18 @@ export interface OwnerAlertItem {
   quickReplyCode: QuickReplyCode | null;
   ownerReplyText: string | null;
   deliveryChannels: NotificationChannel[];
+  verificationType: AlertVerificationType | null;
+  distanceMeters: number | null;
+  hasProof: boolean;
+  proofExpiresAt: string | null;
+  isScannerMuted: boolean;
   createdAt: string;
   repliedAt: string | null;
+}
+
+export interface MuteScannerResponse {
+  ok: true;
+  mutedUntil: string;
 }
 
 export interface OwnerAlertReplyPreview {

@@ -4,6 +4,7 @@ import type {
   CreateScanAlertRequest,
   CreateScanAlertResponse,
   OnboardingResponse,
+  MuteScannerResponse,
   OwnerAlertItem,
   OwnerAlertReplyPreview,
   OwnerProfile,
@@ -481,6 +482,21 @@ export const api = {
       body: JSON.stringify(input),
     }),
 
+  saveVehicleParkingSpot: (id: string, input: { lat: number; lng: number; note?: string | null }) =>
+    request<{ vehicle: OwnerVehicle }>(
+      `/api/vehicles/${encodeURIComponent(id)}/parking-spot`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+    ),
+
+  clearVehicleParkingSpot: (id: string) =>
+    request<{ vehicle: OwnerVehicle }>(
+      `/api/vehicles/${encodeURIComponent(id)}/parking-spot`,
+      { method: 'DELETE' },
+    ),
+
   uploadVehiclePhoto: (id: string, photo: File) => {
     const form = new FormData();
     form.append('photo', photo);
@@ -516,12 +532,41 @@ export const api = {
   getScanVehicle: (token: string) =>
     request<PublicScanVehicle>(`/api/scan/${encodeURIComponent(token)}`, { auth: false }),
 
-  createScanAlert: (token: string, input: CreateScanAlertRequest) =>
-    request<CreateScanAlertResponse>(`/api/scan/${encodeURIComponent(token)}/alert`, {
-      method: 'POST',
-      body: JSON.stringify(input),
-      auth: false,
-    }),
+  createScanAlert: (
+    token: string,
+    input: CreateScanAlertRequest,
+    proof?: Blob | null,
+  ) => {
+    if (proof) {
+      const form = new FormData();
+      form.append('reasonCode', input.reasonCode);
+      if (input.message) form.append('message', input.message);
+      if (input.scannerHint) form.append('scannerHint', input.scannerHint);
+      if (typeof input.scannerLat === 'number' && Number.isFinite(input.scannerLat)) {
+        form.append('scannerLat', String(input.scannerLat));
+      }
+      if (typeof input.scannerLng === 'number' && Number.isFinite(input.scannerLng)) {
+        form.append('scannerLng', String(input.scannerLng));
+      }
+      form.append('proof', proof, 'live-proof.jpg');
+      return request<CreateScanAlertResponse>(
+        `/api/scan/${encodeURIComponent(token)}/alert`,
+        {
+          method: 'POST',
+          body: form,
+          auth: false,
+        },
+      );
+    }
+    return request<CreateScanAlertResponse>(
+      `/api/scan/${encodeURIComponent(token)}/alert`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+        auth: false,
+      },
+    );
+  },
 
   getScanAlertStatus: (token: string, alertId: string, viewToken: string) => {
     const query = new URLSearchParams({ viewToken });
@@ -539,6 +584,52 @@ export const api = {
     const suffix = query.toString() ? `?${query.toString()}` : '';
     return request<{ alerts: OwnerAlertItem[] }>(`/api/alerts${suffix}`);
   },
+
+  getAlertProof: async (alertId: string): Promise<Blob> => {
+    const headers = new Headers({ Accept: 'image/webp,image/*' });
+    const token = getStoredToken();
+    if (token) headers.set('Authorization', `Bearer ${token}`);
+    let response: Response;
+    try {
+      response = await fetch(apiUrl(`/api/alerts/${encodeURIComponent(alertId)}/proof`), {
+        headers,
+        credentials: 'include',
+      });
+    } catch {
+      throw new ApiError(
+        0,
+        'NETWORK_ERROR',
+        'Could not reach the ParkPing server. Check your connection and try again.',
+      );
+    }
+    if (!response.ok) {
+      let errorBody: ApiErrorResponse['error'] | undefined;
+      try {
+        const text = await response.text();
+        if (text) {
+          const parsed = JSON.parse(text) as ApiErrorResponse;
+          errorBody = parsed.error;
+        }
+      } catch {
+        /* ignore malformed error body */
+      }
+      throw new ApiError(
+        response.status,
+        errorBody?.code ?? `HTTP_${response.status}`,
+        errorBody?.message ??
+          (response.status === 404
+            ? 'Proof photo is no longer available.'
+            : 'Could not load proof photo.'),
+      );
+    }
+    return response.blob();
+  },
+
+  muteAlertScanner: (alertId: string) =>
+    request<MuteScannerResponse>(
+      `/api/alerts/${encodeURIComponent(alertId)}/mute-scanner`,
+      { method: 'POST' },
+    ),
 
   getReplyPreview: (replyToken: string) => {
     const query = new URLSearchParams({ replyToken });

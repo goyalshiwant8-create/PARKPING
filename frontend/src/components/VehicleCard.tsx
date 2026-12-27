@@ -1,21 +1,27 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Camera,
+  CheckCircle2,
   Eye,
   EyeOff,
   Loader2,
+  LocateFixed,
+  MapPin,
+  Navigation,
   Pause,
   Pencil,
   Play,
   QrCode,
   RefreshCw,
   Trash2,
+  X,
 } from 'lucide-react';
 import type { OwnerVehicle } from '../lib/types';
 import { assetUrl } from '../lib/api';
 import { VEHICLE_TYPE_LABEL } from '../lib/constants';
 import { cn } from '../lib/cn';
-import { Badge, Button } from './ui';
+import { timeAgo } from '../lib/format';
+import { Badge, Button, Field, Modal, TextArea } from './ui';
 import { Plate, PrivacyPill, vehicleIcon } from './brand';
 
 interface VehicleCardProps {
@@ -26,6 +32,21 @@ interface VehicleCardProps {
   onToggleActive: () => void;
   onRegenerate: () => void;
   onDelete: () => void;
+  onSaveSpot: (lat: number, lng: number, note: string | null) => Promise<boolean>;
+  onClearSpot: () => Promise<boolean>;
+}
+
+function locationErrorMessage(error: GeolocationPositionError): string {
+  switch (error.code) {
+    case error.PERMISSION_DENIED:
+      return 'Location permission was blocked. Allow location access in your browser, then tap Try again.';
+    case error.POSITION_UNAVAILABLE:
+      return 'Could not determine your location. Move near a window or step outside and tap Try again.';
+    case error.TIMEOUT:
+      return 'Getting your location timed out. Tap Try again to capture your parking spot.';
+    default:
+      return 'Could not read your current location. Tap Try again.';
+  }
 }
 
 export function VehicleCard({
@@ -36,15 +57,104 @@ export function VehicleCard({
   onToggleActive,
   onRegenerate,
   onDelete,
+  onSaveSpot,
+  onClearSpot,
 }: VehicleCardProps) {
   const Icon = vehicleIcon(vehicle.vehicleType);
   const [photoFailed, setPhotoFailed] = useState(false);
+
+  const [spotModalOpen, setSpotModalOpen] = useState(false);
+  const [spotLat, setSpotLat] = useState<number | null>(null);
+  const [spotLng, setSpotLng] = useState<number | null>(null);
+  const [spotAccuracy, setSpotAccuracy] = useState<number | null>(null);
+  const [spotNote, setSpotNote] = useState('');
+  const [locating, setLocating] = useState(false);
+  const [locationError, setLocationError] = useState<string | null>(null);
+  const [savingSpot, setSavingSpot] = useState(false);
+  const [clearingSpot, setClearingSpot] = useState(false);
+  const geoRequestRef = useRef(0);
+
+  const savedSpot = vehicle.parkingSpot;
+  const navigateUrl = savedSpot
+    ? `https://www.google.com/maps/dir/?api=1&destination=${savedSpot.lat},${savedSpot.lng}&travelmode=walking`
+    : '';
 
   useEffect(() => {
     setPhotoFailed(false);
   }, [vehicle.photoUrl]);
 
+  useEffect(
+    () => () => {
+      geoRequestRef.current += 1;
+    },
+    []
+  );
+
   const showPhoto = Boolean(vehicle.photoUrl) && !photoFailed;
+
+  const requestOwnerLocation = () => {
+    const requestId = geoRequestRef.current + 1;
+    geoRequestRef.current = requestId;
+    setLocating(true);
+    setLocationError(null);
+    setSpotLat(null);
+    setSpotLng(null);
+    setSpotAccuracy(null);
+
+    if (!('geolocation' in navigator) || !navigator.geolocation) {
+      setLocating(false);
+      setLocationError(
+        'Location is not available in this browser. Open ParkPing on your phone to save your spot.',
+      );
+      return;
+    }
+
+    navigator.geolocation.getCurrentPosition(
+      (position) => {
+        if (geoRequestRef.current !== requestId) return;
+        setSpotLat(position.coords.latitude);
+        setSpotLng(position.coords.longitude);
+        setSpotAccuracy(position.coords.accuracy ?? null);
+        setLocating(false);
+      },
+      (error) => {
+        if (geoRequestRef.current !== requestId) return;
+        setLocating(false);
+        setLocationError(locationErrorMessage(error));
+      },
+      { enableHighAccuracy: true, timeout: 15_000, maximumAge: 0 },
+    );
+  };
+
+  const openSpotModal = () => {
+    setSpotNote('');
+    setSpotModalOpen(true);
+    requestOwnerLocation();
+  };
+
+  const closeSpotModal = () => {
+    geoRequestRef.current += 1;
+    setSpotModalOpen(false);
+    setLocating(false);
+    setLocationError(null);
+    setSavingSpot(false);
+  };
+
+  const handleSaveSpot = async () => {
+    if (spotLat === null || spotLng === null || savingSpot) return;
+    setSavingSpot(true);
+    const trimmedNote = spotNote.trim();
+    const saved = await onSaveSpot(spotLat, spotLng, trimmedNote || null);
+    setSavingSpot(false);
+    if (saved) closeSpotModal();
+  };
+
+  const handleClearSpot = async () => {
+    if (clearingSpot) return;
+    setClearingSpot(true);
+    await onClearSpot();
+    setClearingSpot(false);
+  };
 
   const mobileActionClass =
     'flex h-10 w-10 items-center justify-center rounded-xl border border-ink/10 bg-cream text-ink-muted transition hover:border-ink/20 hover:text-ink disabled:opacity-50';
@@ -204,6 +314,60 @@ export function VehicleCard({
           </span>
         </div>
 
+        {savedSpot ? (
+          <div className="mt-2.5 rounded-2xl border border-pine/20 bg-pine px-2.5 py-2 text-cream shadow-sm sm:mt-3 sm:rounded-3xl sm:px-3 sm:py-2.5">
+            <div className="flex items-center gap-2">
+              <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-white/10 text-lime">
+                <MapPin className="h-3.5 w-3.5" aria-hidden="true" />
+              </span>
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-[11px] font-bold leading-4 text-cream sm:text-xs">
+                  {savedSpot.note || 'Parking spot saved'}
+                </p>
+                <p className="text-[9px] font-medium leading-3.5 text-cream/70 sm:text-[10px]">
+                  Saved {timeAgo(savedSpot.savedAt)} · visible only to you
+                </p>
+              </div>
+            </div>
+            <div className="mt-2 flex items-center gap-1.5">
+              <a
+                href={navigateUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex min-h-[38px] flex-1 items-center justify-center gap-1.5 rounded-full bg-lime px-2.5 py-1.5 text-[10px] font-bold text-ink transition hover:bg-lime-dark sm:min-h-[36px] sm:text-[11px]"
+              >
+                <Navigation className="h-3.5 w-3.5" aria-hidden="true" />
+                Navigate
+              </a>
+              <button
+                type="button"
+                onClick={() => void handleClearSpot()}
+                disabled={busy || clearingSpot}
+                className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-full border border-cream/25 bg-white/10 px-2.5 py-1.5 text-[10px] font-bold text-cream transition hover:bg-white/15 disabled:opacity-50 sm:min-h-[36px] sm:text-[11px]"
+                aria-label={`Clear saved parking spot for ${vehicle.vehicleLabel}`}
+              >
+                {clearingSpot ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                Clear Spot
+              </button>
+            </div>
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={openSpotModal}
+            disabled={busy}
+            className="mt-2.5 inline-flex min-h-[38px] w-full items-center justify-center gap-1.5 rounded-full border border-pine/20 bg-mint-50 px-3 py-1.5 text-[11px] font-bold text-pine transition hover:border-pine/35 hover:bg-mint-100 disabled:opacity-50 sm:mt-3 sm:min-h-[36px] sm:text-xs"
+            aria-label={`Save parking spot for ${vehicle.vehicleLabel}`}
+          >
+            <MapPin className="h-3.5 w-3.5" aria-hidden="true" />
+            Save Spot
+          </button>
+        )}
+
         {!vehicle.isActive && vehicle.pausedMessage ? (
           <p className="mt-2 line-clamp-2 rounded-xl bg-amber-soft px-2.5 py-1.5 text-[10px] leading-4 text-[#7A5009] sm:mt-3 sm:px-3 sm:py-2 sm:text-[11px] sm:leading-5">
             Paused message: “{vehicle.pausedMessage}”
@@ -337,6 +501,93 @@ export function VehicleCard({
           ) : null}
         </div>
       </div>
+
+      <Modal
+        open={spotModalOpen}
+        onClose={closeSpotModal}
+        title="Save parking spot"
+        description="Used privately to check nearby GPS or ask scanners for a live photo. Scanners never see your coordinates or note."
+        size="sm"
+        closeOnBackdrop={!savingSpot}
+        closeOnEscape={!savingSpot}
+        footer={
+          <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+            <Button variant="secondary" onClick={closeSpotModal} disabled={savingSpot}>
+              Cancel
+            </Button>
+            <Button
+              leftIcon={MapPin}
+              loading={savingSpot}
+              disabled={locating || spotLat === null || spotLng === null}
+              onClick={() => void handleSaveSpot()}
+            >
+              Save parking spot
+            </Button>
+          </div>
+        }
+      >
+        <div className="space-y-4">
+          <div className="rounded-2xl border border-pine/15 bg-mint-50 p-3.5">
+            <div className="flex items-start gap-3">
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white text-pine shadow-sm">
+                {locating ? (
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                ) : spotLat !== null && spotLng !== null ? (
+                  <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                ) : (
+                  <LocateFixed className="h-4 w-4" aria-hidden="true" />
+                )}
+              </span>
+              <div className="min-w-0 flex-1">
+                <p className="text-xs font-bold text-ink">
+                  {locating
+                    ? 'Getting your current location…'
+                    : spotLat !== null && spotLng !== null
+                      ? 'Current parking spot captured'
+                      : 'Location not captured yet'}
+                </p>
+                <p className="mt-0.5 text-[11px] leading-4 text-ink-muted">
+                  {locating
+                    ? 'Allow location access and keep your phone near the parked vehicle.'
+                    : spotLat !== null && spotLng !== null
+                      ? `Accurate to about ${Math.max(1, Math.round(spotAccuracy ?? 10))}m. Scanners within 200m can verify nearby; others must send a live photo.`
+                      : 'Allow location access to capture where your vehicle is parked right now.'}
+                </p>
+                {locationError ? (
+                  <div className="mt-2">
+                    <p className="text-[11px] font-medium leading-4 text-coral">{locationError}</p>
+                    <button
+                      type="button"
+                      onClick={requestOwnerLocation}
+                      disabled={locating}
+                      className="mt-2 inline-flex min-h-[36px] items-center rounded-full border border-pine/20 bg-white px-3 py-1.5 text-[11px] font-bold text-pine transition hover:border-pine/35 disabled:opacity-50"
+                    >
+                      Try again
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            </div>
+          </div>
+
+          <Field
+            label="Parking note"
+            htmlFor="parking-spot-note"
+            optional
+            hint={`${spotNote.length}/120 characters`}
+          >
+            <TextArea
+              id="parking-spot-note"
+              value={spotNote}
+              onChange={(event) => setSpotNote(event.target.value)}
+              placeholder="e.g. Basement B2, Pillar 14"
+              maxLength={120}
+              rows={2}
+              disabled={savingSpot}
+            />
+          </Field>
+        </div>
+      </Modal>
     </article>
   );
 }

@@ -228,6 +228,38 @@ export default function DashboardPage() {
     }
   };
 
+  const handleSaveParkingSpot = async (
+    vehicle: OwnerVehicle,
+    lat: number,
+    lng: number,
+    note: string | null,
+  ): Promise<boolean> => {
+    try {
+      const response = await api.saveVehicleParkingSpot(vehicle.id, { lat, lng, note });
+      upsertVehicle(response.vehicle);
+      toast(
+        'Parking spot saved. Scanners must now verify nearby or capture a live photo.',
+        'success',
+      );
+      return true;
+    } catch (err) {
+      toast(errorMessage(err, 'Could not save the parking spot.'), 'error');
+      return false;
+    }
+  };
+
+  const handleClearParkingSpot = async (vehicle: OwnerVehicle): Promise<boolean> => {
+    try {
+      const response = await api.clearVehicleParkingSpot(vehicle.id);
+      upsertVehicle(response.vehicle);
+      toast('Parking spot cleared. Live camera proof is now required.', 'success');
+      return true;
+    } catch (err) {
+      toast(errorMessage(err, 'Could not clear the parking spot.'), 'error');
+      return false;
+    }
+  };
+
   const handleConfirm = async () => {
     if (!confirmAction) return;
     setConfirmLoading(true);
@@ -606,6 +638,10 @@ export default function DashboardPage() {
                           setConfirmAction({ kind: 'regenerate', vehicle })
                         }
                         onDelete={() => setConfirmAction({ kind: 'delete', vehicle })}
+                        onSaveSpot={(lat, lng, note) =>
+                          handleSaveParkingSpot(vehicle, lat, lng, note)
+                        }
+                        onClearSpot={() => handleClearParkingSpot(vehicle)}
                       />
                     ))}
                   </div>

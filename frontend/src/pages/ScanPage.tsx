@@ -1,13 +1,16 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import {
   AlertTriangle,
   ArrowRight,
   BellRing,
+  Camera,
   CheckCircle2,
   Clock3,
   Loader2,
+  LocateFixed,
   Lock,
+  MapPin,
   Pause,
   RefreshCw,
   Send,
@@ -16,6 +19,7 @@ import {
 } from 'lucide-react';
 import type {
   AlertReasonCode,
+  CreateScanAlertRequest,
   NotificationChannel,
   PublicAlertStatus,
   PublicScanVehicle,
@@ -47,6 +51,24 @@ import {
   buttonClasses,
 } from '../components/ui';
 import { Logo, Plate, PrivacyPill, reasonIcon, vehicleIcon } from '../components/brand';
+import { LiveCameraCapture } from '../components/LiveCameraCapture';
+
+function gpsErrorMessage(error: unknown): string {
+  const code =
+    error && typeof error === 'object' && 'code' in error
+      ? Number((error as { code?: unknown }).code)
+      : 0;
+  switch (code) {
+    case 1:
+      return 'Location permission is blocked. Allow location access in your browser, or use the live camera instead.';
+    case 2:
+      return 'Could not determine your location right now. Move near a window and try again, or use the live camera instead.';
+    case 3:
+      return 'Location check timed out. Try again, or use the live camera instead.';
+    default:
+      return 'Location is not available in this browser. Use the live camera instead.';
+  }
+}
 
 interface StoredAlert {
   alertId: string;
@@ -128,17 +150,26 @@ export default function ScanPage() {
   const [sendError, setSendError] = useState<string | null>(null);
   const [cooldown, setCooldown] = useState(0);
 
+  const [verifyWithCamera, setVerifyWithCamera] = useState(false);
+  const [gpsState, setGpsState] = useState<'idle' | 'locating' | 'error' | 'too_far'>('idle');
+  const [gpsMessage, setGpsMessage] = useState<string | null>(null);
+  const [cameraProof, setCameraProof] = useState<Blob | null>(null);
+  const geoRequestRef = useRef(0);
+
   const [activeAlert, setActiveAlert] = useState<StoredAlert | null>(null);
   const [alertStatus, setAlertStatus] = useState<PublicAlertStatus | null>(null);
   const [pollError, setPollError] = useState<string | null>(null);
 
   const reasons = useMemo(() => getPresetReasons(vehicle?.presetReasons), [vehicle?.presetReasons]);
   const VehicleIcon = vehicleIcon(vehicle?.vehicleType ?? 'car');
+  const requiresLocationMatch = vehicle?.requiresLocationMatch === true;
+  const useCameraVerification = !requiresLocationMatch || verifyWithCamera;
 
   usePageTitle(vehicle ? `${vehicle.vehicleLabel} · ParkPing` : 'Parking scan · ParkPing');
 
   // Reset per-QR state whenever the scanned token changes.
   useEffect(() => {
+    geoRequestRef.current += 1;
     setVehicle(null);
     setPhotoFailed(false);
     setLoadError(null);
@@ -146,10 +177,22 @@ export default function ScanPage() {
     setMessage('');
     setSendError(null);
     setCooldown(0);
+    setVerifyWithCamera(false);
+    setGpsState('idle');
+    setGpsMessage(null);
+    setCameraProof(null);
     setPollError(null);
     setAlertStatus(null);
     setActiveAlert(qrToken ? readStoredAlert(qrToken) : null);
   }, [qrToken]);
+
+  // Invalidate any in-flight geolocation request if the page unmounts.
+  useEffect(
+    () => () => {
+      geoRequestRef.current += 1;
+    },
+    [],
+  );
 
   // Load the zero-PII public vehicle view.
   useEffect(() => {
@@ -256,22 +299,62 @@ export default function ScanPage() {
     };
   }, [activeAlert, qrToken, vehicle]);
 
-  const handleSend = async () => {
-    if (!vehicle || !qrToken || sending || cooldown > 0) return;
-    if (!vehicle.isActive) return;
-    if (!selectedReason) {
-      setSendError('Choose a reason first.');
-      return;
-    }
+  const locateScanner = (): Promise<{ lat: number; lng: number }> => {
+    const requestId = geoRequestRef.current + 1;
+    geoRequestRef.current = requestId;
+    return new Promise((resolve, reject) => {
+      if (typeof navigator === 'undefined' || !navigator.geolocation) {
+        reject(new Error('GEOLOCATION_UNAVAILABLE'));
+        return;
+      }
+      let settled = false;
+      let safetyTimer: number | undefined;
+      const finish = (callback: () => void) => {
+        if (settled) return;
+        settled = true;
+        if (safetyTimer !== undefined) window.clearTimeout(safetyTimer);
+        if (requestId !== geoRequestRef.current) {
+          reject(new Error('STALE_LOCATION_REQUEST'));
+          return;
+        }
+        callback();
+      };
+      safetyTimer = window.setTimeout(() => {
+        finish(() => reject({ code: 3 }));
+      }, 16_000);
+      navigator.geolocation.getCurrentPosition(
+        (position) => {
+          finish(() =>
+            resolve({
+              lat: position.coords.latitude,
+              lng: position.coords.longitude,
+            }),
+          );
+        },
+        (error) => finish(() => reject(error)),
+        { enableHighAccuracy: true, timeout: 15_000, maximumAge: 0 },
+      );
+    });
+  };
 
+  const submitAlert = async (
+    proof: Blob | null,
+    coords?: { lat: number; lng: number },
+  ) => {
+    if (!vehicle || !qrToken || !selectedReason) return;
     setSending(true);
     setSendError(null);
     try {
-      const response = await api.createScanAlert(qrToken, {
+      const input: CreateScanAlertRequest = {
         reasonCode: selectedReason,
         message: message.trim() || undefined,
         scannerHint: deviceHint(),
-      });
+      };
+      if (coords) {
+        input.scannerLat = coords.lat;
+        input.scannerLng = coords.lng;
+      }
+      const response = await api.createScanAlert(qrToken, input, proof);
       const stored: StoredAlert = {
         alertId: response.alertId,
         scannerViewToken: response.scannerViewToken,
@@ -292,33 +375,134 @@ export default function ScanPage() {
       });
       setPollError(null);
       setMessage('');
+      setVerifyWithCamera(false);
+      setGpsState('idle');
+      setGpsMessage(null);
+      setCameraProof(null);
     } catch (error: unknown) {
       if (isApiError(error) && error.code === 'QR_PAUSED') {
         setSendError(errorMessage(error, 'Alerts are paused for this vehicle.'));
         setReloadKey((value) => value + 1);
+        setGpsState('idle');
+      } else if (
+        isApiError(error) &&
+        error.code === 'LOCATION_TOO_FAR' &&
+        !useCameraVerification
+      ) {
+        setGpsState('too_far');
+        setGpsMessage(
+          errorMessage(error, 'You must be near the parked vehicle to send an alert.'),
+        );
+      } else if (
+        isApiError(error) &&
+        error.code === 'VERIFICATION_REQUIRED' &&
+        !useCameraVerification
+      ) {
+        setGpsState('error');
+        setGpsMessage(
+          errorMessage(
+            error,
+            'Turn on location sharing or capture a live photo of the vehicle to send an alert.',
+          ),
+        );
+      } else if (
+        isApiError(error) &&
+        (error.code === 'INVALID_IMAGE' || error.code === 'FILE_TOO_LARGE')
+      ) {
+        if (proof) setCameraProof(null);
+        setSendError(
+          errorMessage(
+            error,
+            'That photo could not be used. Retake the live photo and try again.',
+          ),
+        );
+      } else if (isApiError(error) && error.code === 'RATE_LIMITED') {
+        setSendError(
+          errorMessage(error, 'Too many alerts sent recently. Please wait and try again.'),
+        );
+        setCooldown(error.retryAfterSeconds ?? 30);
       } else {
         setSendError(
           isServerWakeUpError(error)
             ? 'The ParkPing server is waking up. Please try again in a moment.'
             : errorMessage(error, 'Could not send your alert. Please try again.'),
         );
-        if (isApiError(error) && error.code === 'RATE_LIMITED') {
-          setCooldown(error.retryAfterSeconds ?? 30);
-        }
       }
     } finally {
       setSending(false);
     }
   };
 
+  const handleSend = async () => {
+    if (
+      !vehicle ||
+      !qrToken ||
+      sending ||
+      gpsState === 'locating' ||
+      cooldown > 0 ||
+      !vehicle.isActive
+    ) {
+      return;
+    }
+    if (!selectedReason) {
+      setSendError('Choose a reason first.');
+      return;
+    }
+
+    if (useCameraVerification) {
+      if (!cameraProof) {
+        setSendError('Take and use a live photo of the vehicle before sending your alert.');
+        return;
+      }
+      await submitAlert(cameraProof);
+      return;
+    }
+
+    setGpsState('locating');
+    setGpsMessage(null);
+    setSendError(null);
+    let coords: { lat: number; lng: number };
+    try {
+      coords = await locateScanner();
+    } catch (error: unknown) {
+      if (error instanceof Error && error.message === 'STALE_LOCATION_REQUEST') return;
+      setGpsState('error');
+      setGpsMessage(gpsErrorMessage(error));
+      return;
+    }
+    setGpsState('idle');
+    await submitAlert(null, coords);
+  };
+
+  const handleUseCameraFallback = () => {
+    setVerifyWithCamera(true);
+    setGpsState('idle');
+    setGpsMessage(null);
+    setSendError(null);
+    setCameraProof(null);
+  };
+
+  const handleUseLocationInstead = () => {
+    setVerifyWithCamera(false);
+    setGpsState('idle');
+    setGpsMessage(null);
+    setSendError(null);
+    setCameraProof(null);
+  };
+
   const handleSendAnother = () => {
     if (qrToken) clearStoredAlert(qrToken);
+    geoRequestRef.current += 1;
     setActiveAlert(null);
     setAlertStatus(null);
     setPollError(null);
     setSelectedReason(null);
     setMessage('');
     setSendError(null);
+    setVerifyWithCamera(false);
+    setGpsState('idle');
+    setGpsMessage(null);
+    setCameraProof(null);
   };
 
   const currentStatus = alertStatus?.status ?? 'sent';
@@ -590,8 +774,8 @@ export default function ScanPage() {
                     Why do you need the owner?
                   </h2>
                   <p className="mt-1.5 text-xs leading-5 text-ink-muted">
-                    Tap a reason, add an optional note, and send. The owner sees only this alert —
-                    never your identity or phone number.
+                    Tap a reason, add an optional note, and verify your presence. The owner sees
+                    only this alert — never your identity or phone number.
                   </p>
 
                   <div
@@ -671,6 +855,92 @@ export default function ScanPage() {
                     />
                   </Field>
 
+                  {useCameraVerification ? (
+                    <div className="mt-4 space-y-2.5">
+                      <div className="rounded-2xl border border-pine/15 bg-mint-50 px-3.5 py-2.5">
+                        <p className="flex items-center gap-1.5 text-xs font-bold text-pine">
+                          <Camera className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          Live camera verification required
+                        </p>
+                        <p className="mt-1 text-[11px] leading-4 text-ink-muted">
+                          {requiresLocationMatch
+                            ? 'Take a fresh photo of the parked vehicle instead of sharing your location. It stays private to the owner and auto-deletes after 24h.'
+                            : "This owner hasn't saved a parking spot, so a fresh live camera photo is required. It stays private to the owner and auto-deletes after 24h."}
+                        </p>
+                        {requiresLocationMatch ? (
+                          <button
+                            type="button"
+                            disabled={sending}
+                            onClick={handleUseLocationInstead}
+                            className="mt-2 inline-flex min-h-[34px] items-center gap-1.5 rounded-full border border-pine/20 bg-white px-3 py-1 text-[11px] font-bold text-pine transition hover:border-pine/40 disabled:opacity-50"
+                          >
+                            <LocateFixed className="h-3 w-3" aria-hidden="true" />
+                            Try location check instead
+                          </button>
+                        ) : null}
+                      </div>
+                      <LiveCameraCapture
+                        disabled={sending}
+                        onChange={(blob) => {
+                          setCameraProof(blob);
+                          if (blob) setSendError(null);
+                        }}
+                      />
+                      {!cameraProof ? (
+                        <p className="text-center text-[11px] font-medium text-ink-muted">
+                          Take the live photo and tap Use Photo to enable sending.
+                        </p>
+                      ) : null}
+                    </div>
+                  ) : (
+                    <div className="mt-4 space-y-2.5">
+                      <div className="rounded-2xl border border-pine/15 bg-mint-50 px-3.5 py-2.5">
+                        <p className="flex items-center gap-1.5 text-xs font-bold text-pine">
+                          <MapPin className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          Nearby check required
+                        </p>
+                        <p className="mt-1 text-[11px] leading-4 text-ink-muted">
+                          This owner saved a parking spot. We&apos;ll check you&apos;re within
+                          200m using your device location. Your coordinates are used only for this
+                          check and never shared.
+                        </p>
+                      </div>
+
+                      {gpsState === 'error' || gpsState === 'too_far' ? (
+                        <div
+                          role="alert"
+                          className="rounded-2xl border border-coral/20 bg-coral-soft px-3.5 py-3"
+                        >
+                          <p className="text-xs font-semibold leading-5 text-[#A83A24]">
+                            {gpsMessage ||
+                              (gpsState === 'too_far'
+                                ? 'You must be near the parked vehicle to send an alert.'
+                                : 'We could not verify your location.')}
+                          </p>
+                          <button
+                            type="button"
+                            disabled={sending}
+                            onClick={handleUseCameraFallback}
+                            className="mt-2 inline-flex min-h-[38px] items-center gap-1.5 rounded-full bg-pine px-3.5 py-1.5 text-[11px] font-bold text-cream transition hover:bg-pine-dark disabled:opacity-50"
+                          >
+                            <Camera className="h-3.5 w-3.5" aria-hidden="true" />
+                            Use Live Camera Instead
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={sending || gpsState === 'locating'}
+                          onClick={handleUseCameraFallback}
+                          className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full border border-ink/15 bg-white px-3 py-1 text-[11px] font-bold text-ink-soft transition hover:border-pine/35 hover:text-pine disabled:opacity-50"
+                        >
+                          <Camera className="h-3 w-3" aria-hidden="true" />
+                          Location off or far away? Use live camera
+                        </button>
+                      )}
+                    </div>
+                  )}
+
                   {cooldown > 0 ? (
                     <p className="mt-3 flex items-center gap-1.5 rounded-2xl bg-amber-soft px-3 py-2.5 text-xs font-semibold text-[#7A5009]">
                       <Clock3 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -691,14 +961,34 @@ export default function ScanPage() {
                     fullWidth
                     size="lg"
                     className="mt-4"
-                    leftIcon={Send}
+                    leftIcon={useCameraVerification ? Send : LocateFixed}
                     rightIcon={ArrowRight}
-                    loading={sending}
-                    disabled={!selectedReason || cooldown > 0 || sending}
+                    loading={sending || gpsState === 'locating'}
+                    disabled={
+                      !selectedReason ||
+                      cooldown > 0 ||
+                      sending ||
+                      gpsState === 'locating' ||
+                      (useCameraVerification && !cameraProof)
+                    }
                     onClick={() => void handleSend()}
                   >
-                    {sending ? 'Sending private alert…' : 'Send private alert'}
+                    {sending
+                      ? useCameraVerification
+                        ? 'Sending private alert…'
+                        : 'Checking location & sending…'
+                      : gpsState === 'locating'
+                        ? 'Checking your location…'
+                        : useCameraVerification
+                          ? 'Send private alert'
+                          : 'Verify Location & Send Alert'}
                   </Button>
+
+                  {useCameraVerification && !cameraProof ? (
+                    <p className="mt-2 text-center text-[11px] font-medium text-ink-muted">
+                      A live camera photo is required before sending.
+                    </p>
+                  ) : null}
 
                   <p className="mt-3 flex items-center justify-center gap-1.5 text-[11px] font-medium text-ink-muted">
                     <Lock className="h-3.5 w-3.5 text-pine" aria-hidden="true" />

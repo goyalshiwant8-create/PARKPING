@@ -196,10 +196,12 @@ export interface AlertPushPayloadInput {
   vehicleLabel: string;
   message: string | null;
   scannerHint: string | null;
+  verificationBadge?: string | null;
 }
 
 export function buildAlertPushPayload(input: AlertPushPayloadInput): PushPayload {
   const lines = [`${input.reasonLabel} · ${input.publicTag} (${input.maskedPlate})`];
+  if (input.verificationBadge) lines.push(input.verificationBadge);
   if (input.message) lines.push(`"${input.message}"`);
   if (input.scannerHint) lines.push(`Near: ${input.scannerHint}`);
 

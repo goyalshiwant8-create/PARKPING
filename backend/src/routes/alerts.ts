@@ -3,6 +3,7 @@ import type { Request, Response } from 'express';
 import { Router } from 'express';
 import type { AppConfig } from '../config.js';
 import {
+  cleanupExpiredVerificationData,
   toOwnerAlertItem,
   toOwnerAlertReplyPreview,
   type AlertRow,
@@ -16,6 +17,7 @@ import {
 } from '../middleware/auth.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { verifySessionToken } from '../utils/crypto.js';
+import { parseImageDataUrl } from '../utils/image.js';
 import { SlidingWindowRateLimiter } from '../utils/rateLimit.js';
 import { QUICK_REPLY_LABELS, replyToAlertSchema } from '../utils/validate.js';
 
@@ -52,6 +54,10 @@ export function createAlertsRouter(
     '/',
     requireAuth,
     asyncHandler<AuthenticatedRequest>(async (req, res: Response) => {
+      // Lazily purge expired proof photos & expired scanner mutes before reading the inbox.
+      await cleanupExpiredVerificationData(db);
+      const now = new Date().toISOString();
+
       const vehicleId =
         typeof req.query.vehicleId === 'string' && req.query.vehicleId.trim()
           ? req.query.vehicleId.trim()
@@ -86,9 +92,142 @@ export function createAlertsRouter(
         AlertRow & Pick<VehicleRow, 'vehicle_label' | 'plate_number' | 'public_tag'>
       >(sql, ...params);
 
+      const mutedRows = await db.all<{ vehicle_id: string; scanner_hash: string }>(
+        `SELECT bs.vehicle_id, bs.scanner_hash
+         FROM blocked_scanners bs
+         JOIN vehicles v ON v.id = bs.vehicle_id
+         WHERE v.user_id = ? AND bs.expires_at > ?`,
+        req.authUser!.id,
+        now
+      );
+      const mutedSet = new Set(
+        mutedRows.map((row) => `${row.vehicle_id}|${row.scanner_hash}`)
+      );
+
       res.status(200).json({
-        alerts: rows.map((row) => toOwnerAlertItem(row, row)),
+        alerts: rows.map((row) =>
+          toOwnerAlertItem(row, row, {
+            isScannerMuted: Boolean(
+              row.scanner_hash && mutedSet.has(`${row.vehicle_id}|${row.scanner_hash}`)
+            ),
+          })
+        ),
       });
+    })
+  );
+
+  router.get(
+    '/:alertId/proof',
+    requireAuth,
+    asyncHandler<AuthenticatedRequest>(async (req, res: Response) => {
+      const alertId = String(req.params.alertId);
+      const row = await db.get<AlertRow & { user_id: string }>(
+        `SELECT a.*, v.user_id
+         FROM alerts a
+         JOIN vehicles v ON v.id = a.vehicle_id
+         WHERE a.id = ?`,
+        alertId
+      );
+
+      if (!row) {
+        res.status(404).json({
+          error: { code: 'NOT_FOUND', message: 'Alert not found' },
+        });
+        return;
+      }
+
+      if (row.user_id !== req.authUser!.id) {
+        res.status(403).json({
+          error: { code: 'FORBIDDEN', message: 'You do not own this vehicle alert' },
+        });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const isExpired =
+        !row.proof_expires_at ||
+        !Number.isFinite(Date.parse(row.proof_expires_at)) ||
+        row.proof_expires_at <= nowIso;
+
+      if (!row.proof_data_url || isExpired) {
+        if (row.proof_data_url) {
+          await db.run('UPDATE alerts SET proof_data_url = NULL WHERE id = ?', row.id);
+        }
+        res.status(404).json({
+          error: { code: 'NOT_FOUND', message: 'Proof photo not found or expired' },
+        });
+        return;
+      }
+
+      const parsed = parseImageDataUrl(row.proof_data_url);
+      if (!parsed || parsed.mimeType !== 'image/webp') {
+        await db.run('UPDATE alerts SET proof_data_url = NULL WHERE id = ?', row.id);
+        res.status(404).json({
+          error: { code: 'NOT_FOUND', message: 'Proof photo not found or expired' },
+        });
+        return;
+      }
+
+      res.setHeader('Content-Type', parsed.mimeType);
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.status(200).send(parsed.buffer);
+    })
+  );
+
+  router.post(
+    '/:alertId/mute-scanner',
+    requireAuth,
+    asyncHandler<AuthenticatedRequest>(async (req, res: Response) => {
+      const alertId = String(req.params.alertId);
+      const row = await db.get<AlertRow & { user_id: string }>(
+        `SELECT a.*, v.user_id
+         FROM alerts a
+         JOIN vehicles v ON v.id = a.vehicle_id
+         WHERE a.id = ?`,
+        alertId
+      );
+
+      if (!row) {
+        res.status(404).json({
+          error: { code: 'NOT_FOUND', message: 'Alert not found' },
+        });
+        return;
+      }
+
+      if (row.user_id !== req.authUser!.id) {
+        res.status(403).json({
+          error: { code: 'FORBIDDEN', message: 'You do not own this vehicle alert' },
+        });
+        return;
+      }
+
+      if (!row.scanner_hash) {
+        res.status(400).json({
+          error: {
+            code: 'VALIDATION_ERROR',
+            message: 'This alert has no scanner fingerprint to mute.',
+          },
+        });
+        return;
+      }
+
+      const now = new Date();
+      const mutedUntil = new Date(now.getTime() + 24 * 60 * 60 * 1000).toISOString();
+      await db.run(
+        `INSERT INTO blocked_scanners (id, vehicle_id, scanner_hash, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (vehicle_id, scanner_hash) DO UPDATE SET
+           expires_at = excluded.expires_at,
+           created_at = excluded.created_at`,
+        crypto.randomUUID(),
+        row.vehicle_id,
+        row.scanner_hash,
+        mutedUntil,
+        now.toISOString()
+      );
+
+      res.status(200).json({ ok: true, mutedUntil });
     })
   );
 
@@ -215,7 +354,19 @@ export function createAlertsRouter(
       );
       if (!updated) throw new Error('Could not load updated alert');
 
-      res.status(200).json({ alert: toOwnerAlertItem(updated, row) });
+      const muted = updated.scanner_hash
+        ? await db.get<{ id: string }>(
+            `SELECT id FROM blocked_scanners
+             WHERE vehicle_id = ? AND scanner_hash = ? AND expires_at > ?`,
+            updated.vehicle_id,
+            updated.scanner_hash,
+            now
+          )
+        : undefined;
+
+      res.status(200).json({
+        alert: toOwnerAlertItem(updated, row, { isScannerMuted: Boolean(muted) }),
+      });
     })
   );
 

@@ -3,6 +3,8 @@ import type { Request, Response } from 'express';
 import { Router } from 'express';
 import type { AppConfig } from '../config.js';
 import {
+  hasParkingSpot,
+  PROOF_TTL_MS,
   toPublicAlertStatus,
   toPublicScanVehicle,
   type AlertRow,
@@ -10,19 +12,94 @@ import {
   type UserRow,
   type VehicleRow,
 } from '../db.js';
-import type { NotificationChannel } from '../../../shared/types.js';
+import type { AlertVerificationType, NotificationChannel } from '../../../shared/types.js';
+import { handleScanProofUpload } from '../middleware/upload.js';
 import type { NotificationDispatcher } from '../services/notifications.js';
 import { isPushConfigured } from '../services/push.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { generateOpaqueToken } from '../utils/crypto.js';
+import {
+  InvalidImageError,
+  sanitizeProofPhoto,
+  type SanitizedProofPhoto,
+} from '../utils/image.js';
 import { SlidingWindowRateLimiter } from '../utils/rateLimit.js';
 import { createScanAlertSchema } from '../utils/validate.js';
+
+const GPS_MATCH_RADIUS_METERS = 200;
+const SCANNER_ALERT_COOLDOWN_MS = 3 * 60 * 1000;
+const VERIFICATION_REQUIRED_MESSAGE =
+  'Turn on location sharing or capture a live photo of the vehicle to send an alert.';
+const LOCATION_TOO_FAR_MESSAGE = 'You must be near the parked vehicle to send an alert.';
 
 function safeStringEqual(a: string, b: string): boolean {
   const bufA = Buffer.from(a, 'utf8');
   const bufB = Buffer.from(b, 'utf8');
   if (bufA.length !== bufB.length) return false;
   return crypto.timingSafeEqual(bufA, bufB);
+}
+
+/** Keyed scanner fingerprint — never exposed publicly and never a plain hash. */
+export function computeScannerHash(
+  secret: string,
+  clientIp: string,
+  userAgent: string,
+  vehicleId: string
+): string {
+  return crypto
+    .createHmac('sha256', secret)
+    .update(`${clientIp}|${userAgent}|${vehicleId}`)
+    .digest('hex');
+}
+
+export function haversineDistanceMeters(
+  lat1: number,
+  lng1: number,
+  lat2: number,
+  lng2: number
+): number {
+  const toRad = (degrees: number): number => (degrees * Math.PI) / 180;
+  const earthRadiusMeters = 6_371_000;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return earthRadiusMeters * c;
+}
+
+function parseScannerCoords(
+  body: Record<string, unknown>
+): { lat: number; lng: number } | null {
+  const toNumber = (value: unknown): number => {
+    if (typeof value === 'number') return value;
+    if (typeof value === 'string' && value.trim() !== '') return Number(value);
+    return Number.NaN;
+  };
+  const lat = toNumber(body.scannerLat);
+  const lng = toNumber(body.scannerLng);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return null;
+  return { lat, lng };
+}
+
+function initialDeliveryChannels(
+  owner: UserRow,
+  config: AppConfig
+): NotificationChannel[] {
+  const channels: NotificationChannel[] = [];
+  if (owner.notify_in_app === 1) channels.push('in_app');
+  if (config.telegramBotToken && owner.notify_telegram === 1 && owner.telegram_chat_id) {
+    channels.push('telegram');
+  }
+  if (config.smtpHost && owner.notify_email === 1 && owner.email) {
+    channels.push('email');
+  }
+  if (isPushConfigured(config) && owner.notify_push === 1) {
+    channels.push('push');
+  }
+  return channels;
 }
 
 export function createScanRouter(
@@ -62,9 +139,13 @@ export function createScanRouter(
 
   router.post(
     '/:token/alert',
+    handleScanProofUpload,
     asyncHandler(async (req: Request, res: Response) => {
       const token = String(req.params.token);
-      const parsed = createScanAlertSchema.safeParse(req.body);
+      const body = (
+        req.body && typeof req.body === 'object' ? req.body : {}
+      ) as Record<string, unknown>;
+      const parsed = createScanAlertSchema.safeParse(body);
       if (!parsed.success) {
         res.status(400).json({
           error: {
@@ -103,7 +184,157 @@ export function createScanRouter(
         return;
       }
 
+      const owner = await db.get<UserRow>(
+        'SELECT * FROM users WHERE id = ?',
+        vehicle.user_id
+      );
+      if (!owner) {
+        res.status(404).json({
+          error: { code: 'QR_NOT_FOUND', message: 'Vehicle owner account not found' },
+        });
+        return;
+      }
+
       const clientIp = req.ip || 'unknown';
+      const userAgent = req.get('user-agent') ?? '';
+      const scannerHash = computeScannerHash(
+        config.sessionSecret,
+        clientIp,
+        userAgent,
+        vehicle.id
+      );
+
+      const nowDate = new Date();
+      const now = nowDate.toISOString();
+      const initialChannels = initialDeliveryChannels(owner, config);
+
+      // 1. Muted scanner: silently pretend the alert was accepted without notifying owner.
+      const muted = await db.get<{ id: string }>(
+        `SELECT id FROM blocked_scanners
+         WHERE vehicle_id = ? AND scanner_hash = ? AND expires_at > ?`,
+        vehicle.id,
+        scannerHash,
+        now
+      );
+      if (muted) {
+        res.status(201).json({
+          alertId: crypto.randomUUID(),
+          scannerViewToken: generateOpaqueToken(16),
+          status: 'sent',
+          deliveryChannels: initialChannels,
+          createdAt: now,
+        });
+        return;
+      }
+
+      // 2. Smart per-scanner cooldown: max 1 accepted alert per 3 minutes per vehicle.
+      const recent = await db.get<{ created_at: string }>(
+        `SELECT created_at FROM alerts
+         WHERE vehicle_id = ? AND scanner_hash = ?
+         ORDER BY created_at DESC LIMIT 1`,
+        vehicle.id,
+        scannerHash
+      );
+      if (recent) {
+        const lastMs = Date.parse(recent.created_at);
+        if (Number.isFinite(lastMs)) {
+          const remainingMs = lastMs + SCANNER_ALERT_COOLDOWN_MS - nowDate.getTime();
+          if (remainingMs > 0) {
+            const retryAfterSeconds = Math.max(1, Math.ceil(remainingMs / 1000));
+            res.setHeader('Retry-After', String(retryAfterSeconds));
+            res.status(429).json({
+              error: {
+                code: 'RATE_LIMITED',
+                message: `You already sent an alert for this vehicle. Please wait ${retryAfterSeconds} seconds before sending another.`,
+                details: { retryAfterSeconds },
+              },
+            });
+            return;
+          }
+        }
+      }
+
+      // 3. Anti-fake verification (GPS match and/or fresh live camera proof).
+      const hasSpot = hasParkingSpot(vehicle);
+      const coords = parseScannerCoords(body);
+      let proof: SanitizedProofPhoto | null = null;
+
+      let verificationType: AlertVerificationType;
+      let distanceMeters: number | null = null;
+      let proofDataUrl: string | null = null;
+      let proofExpiresAt: string | null = null;
+
+      try {
+        // Any attached proof must be a real, sanitizable image (rejects disguised files).
+        if (req.file?.buffer) {
+          proof = await sanitizeProofPhoto(req.file.buffer);
+        }
+        const attachedProof = proof;
+
+        if (hasSpot) {
+          if (coords) {
+            const distance = haversineDistanceMeters(
+              coords.lat,
+              coords.lng,
+              Number(vehicle.parked_lat),
+              Number(vehicle.parked_lng)
+            );
+            if (distance <= GPS_MATCH_RADIUS_METERS) {
+              verificationType = 'gps_verified';
+              distanceMeters = Math.round(distance);
+            } else {
+              if (!attachedProof) {
+                res.status(403).json({
+                  error: {
+                    code: 'LOCATION_TOO_FAR',
+                    message: LOCATION_TOO_FAR_MESSAGE,
+                  },
+                });
+                return;
+              }
+              verificationType = 'live_camera';
+              proofDataUrl = attachedProof.dataUrl;
+              proofExpiresAt = new Date(nowDate.getTime() + PROOF_TTL_MS).toISOString();
+            }
+          } else {
+            if (!attachedProof) {
+              res.status(400).json({
+                error: {
+                  code: 'VERIFICATION_REQUIRED',
+                  message: VERIFICATION_REQUIRED_MESSAGE,
+                },
+              });
+              return;
+            }
+            verificationType = 'live_camera';
+            proofDataUrl = attachedProof.dataUrl;
+            proofExpiresAt = new Date(nowDate.getTime() + PROOF_TTL_MS).toISOString();
+          }
+        } else {
+          if (!attachedProof) {
+            res.status(400).json({
+              error: {
+                code: 'VERIFICATION_REQUIRED',
+                message: VERIFICATION_REQUIRED_MESSAGE,
+              },
+            });
+            return;
+          }
+          verificationType = 'live_camera';
+          proofDataUrl = attachedProof.dataUrl;
+          proofExpiresAt = new Date(nowDate.getTime() + PROOF_TTL_MS).toISOString();
+        }
+      } catch (err) {
+        if (err instanceof InvalidImageError) {
+          res.status(400).json({
+            error: { code: 'INVALID_IMAGE', message: err.message },
+          });
+          return;
+        }
+        throw err;
+      }
+
+      // 4. General IP / QR rate limits (only consumed once verification passes).
       const perVehicleLimit = scanLimiter.consume(`${clientIp}:${token}`);
       const globalLimit = globalIpLimiter.consume(`global:${clientIp}`);
       if (!perVehicleLimit.allowed || !globalLimit.allowed) {
@@ -122,28 +353,17 @@ export function createScanRouter(
         return;
       }
 
-      const owner = await db.get<UserRow>(
-        'SELECT * FROM users WHERE id = ?',
-        vehicle.user_id
-      );
-      if (!owner) {
-        res.status(404).json({
-          error: { code: 'QR_NOT_FOUND', message: 'Vehicle owner account not found' },
-        });
-        return;
-      }
-
       const alertId = crypto.randomUUID();
       const scannerViewToken = generateOpaqueToken(16);
       const ownerReplyToken = generateOpaqueToken(18);
-      const now = new Date().toISOString();
 
       await db.run(
         `INSERT INTO alerts (
           id, vehicle_id, reason_code, message, scanner_hint, status,
           quick_reply_code, owner_reply_text, scanner_view_token, owner_reply_token,
-          delivery_channels_json, created_at, replied_at
-        ) VALUES (?, ?, ?, ?, ?, 'sent', NULL, NULL, ?, ?, '["in_app"]', ?, NULL)`,
+          delivery_channels_json, verification_type, distance_meters, proof_data_url,
+          proof_expires_at, scanner_hash, created_at, replied_at
+        ) VALUES (?, ?, ?, ?, ?, 'sent', NULL, NULL, ?, ?, '["in_app"]', ?, ?, ?, ?, ?, ?, NULL)`,
         alertId,
         vehicle.id,
         parsed.data.reasonCode,
@@ -151,6 +371,11 @@ export function createScanRouter(
         parsed.data.scannerHint ?? null,
         scannerViewToken,
         ownerReplyToken,
+        verificationType,
+        distanceMeters,
+        proofDataUrl,
+        proofExpiresAt,
+        scannerHash,
         now
       );
 
@@ -162,18 +387,6 @@ export function createScanRouter(
 
       // Return 201 immediately so the scanner sees "Waiting for the owner..." in <100ms
       // instead of blocking on external Telegram/SMTP network calls (Render Free stalls SMTP).
-      const initialChannels: NotificationChannel[] = [];
-      if (owner.notify_in_app === 1) initialChannels.push('in_app');
-      if (config.telegramBotToken && owner.notify_telegram === 1 && owner.telegram_chat_id) {
-        initialChannels.push('telegram');
-      }
-      if (config.smtpHost && owner.notify_email === 1 && owner.email) {
-        initialChannels.push('email');
-      }
-      if (isPushConfigured(config) && owner.notify_push === 1) {
-        initialChannels.push('push');
-      }
-
       await db.run(
         'UPDATE alerts SET delivery_channels_json = ? WHERE id = ?',
         JSON.stringify(initialChannels),

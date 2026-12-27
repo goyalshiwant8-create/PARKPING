@@ -1,14 +1,19 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  BellOff,
   BellRing,
+  Camera,
   CheckCircle2,
   Clock3,
   Inbox,
+  Loader2,
+  MapPin,
   MessageSquare,
   RefreshCw,
   Send,
   ShieldCheck,
   X,
+  ZoomIn,
 } from 'lucide-react';
 import type { OwnerAlertItem, OwnerVehicle, QuickReplyCode } from '../lib/types';
 import { api, errorMessage } from '../lib/api';
@@ -26,6 +31,7 @@ import {
   Button,
   EmptyState,
   LiveDot,
+  Modal,
   SelectInput,
   TextInput,
   type BadgeTone,
@@ -46,6 +52,143 @@ const STATUS_META: Record<
   replied: { label: 'Replied', tone: 'success' },
 };
 
+function AlertTrustBadge({ alert }: { alert: OwnerAlertItem }) {
+  if (alert.verificationType === 'gps_verified') {
+    const label =
+      alert.distanceMeters !== null && Number.isFinite(alert.distanceMeters)
+        ? `Verified Nearby (${Math.max(0, Math.round(alert.distanceMeters))}m)`
+        : 'Verified Nearby';
+    return (
+      <span
+        className="inline-flex items-center gap-1.5 rounded-full border border-pine/20 bg-mint-100 px-2.5 py-1 text-[10px] font-bold text-pine sm:text-[11px]"
+        title="Scanner GPS matched your saved parking spot"
+      >
+        <MapPin className="h-3 w-3 shrink-0" aria-hidden="true" />
+        {label}
+      </span>
+    );
+  }
+  if (alert.verificationType === 'live_camera') {
+    return (
+      <span
+        className="inline-flex items-center gap-1.5 rounded-full border border-pine/20 bg-mint-100 px-2.5 py-1 text-[10px] font-bold text-pine sm:text-[11px]"
+        title="Scanner captured a fresh in-app live camera photo"
+      >
+        <Camera className="h-3 w-3 shrink-0" aria-hidden="true" />
+        Live Camera Verified
+      </span>
+    );
+  }
+  return null;
+}
+
+/** Fetches the proof privately with owner auth and opens it in a clean zoom modal. */
+function LiveProofThumbnail({ alert }: { alert: OwnerAlertItem }) {
+  const [proofUrl, setProofUrl] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState(false);
+  const [zoomOpen, setZoomOpen] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    let objectUrl: string | null = null;
+    setLoading(true);
+    setFailed(false);
+
+    api
+      .getAlertProof(alert.id)
+      .then((blob) => {
+        if (cancelled) return;
+        objectUrl = URL.createObjectURL(blob);
+        setProofUrl(objectUrl);
+        setLoading(false);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setFailed(true);
+        setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [alert.id]);
+
+  if (failed) {
+    return (
+      <span className="inline-flex h-12 items-center rounded-xl border border-ink/10 bg-cream px-2.5 text-[10px] font-medium text-ink-muted sm:h-14">
+        Proof unavailable
+      </span>
+    );
+  }
+
+  if (loading || !proofUrl) {
+    return (
+      <span
+        className="flex h-12 w-16 shrink-0 items-center justify-center rounded-xl border border-ink/10 bg-cream sm:h-14 sm:w-20"
+        aria-label="Loading live camera proof"
+      >
+        <Loader2 className="h-4 w-4 animate-spin text-pine" aria-hidden="true" />
+      </span>
+    );
+  }
+
+  return (
+    <>
+      <button
+        type="button"
+        onClick={() => setZoomOpen(true)}
+        className="group relative h-12 w-16 shrink-0 overflow-hidden rounded-xl border border-pine/20 bg-ink shadow-sm transition hover:border-pine/45 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-pine sm:h-14 sm:w-20"
+        aria-label={`View live camera proof from the scanner for ${alert.vehicleLabel}`}
+      >
+        <img
+          src={proofUrl}
+          alt="Live camera proof from scanner"
+          className="h-full w-full object-cover transition duration-300 group-hover:scale-105"
+        />
+        <span className="absolute bottom-1 right-1 flex h-5 w-5 items-center justify-center rounded-full bg-black/65 text-white shadow-sm">
+          <ZoomIn className="h-3 w-3" aria-hidden="true" />
+        </span>
+      </button>
+
+      <Modal
+        open={zoomOpen}
+        onClose={() => setZoomOpen(false)}
+        title="Live camera proof"
+        description={`Captured by the scanner for ${alert.vehicleLabel} ${
+          alert.createdAt ? timeAgo(alert.createdAt) : ''
+        }. Stored privately and auto-deletes 24h after the alert.`}
+        size="md"
+        footer={
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+            <p className="text-[11px] text-ink-muted">
+              {alert.proofExpiresAt
+                ? `Deletes automatically by ${formatDateTime(alert.proofExpiresAt)}`
+                : 'Deletes automatically after 24h'}
+            </p>
+            <Button variant="secondary" onClick={() => setZoomOpen(false)}>
+              Close
+            </Button>
+          </div>
+        }
+      >
+        <div className="overflow-hidden rounded-2xl border border-ink/10 bg-ink">
+          <img
+            src={proofUrl}
+            alt={`Live camera proof captured for ${alert.vehicleLabel}`}
+            className="mx-auto max-h-[66dvh] w-full object-contain"
+          />
+        </div>
+        <p className="mt-3 flex items-center gap-1.5 text-[11px] leading-4 text-ink-muted">
+          <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-pine" aria-hidden="true" />
+          Only you can view this photo. It is never shown on public scan pages.
+        </p>
+      </Modal>
+    </>
+  );
+}
+
 export function AlertsPanel({ vehicles, onUnreadCountChange }: AlertsPanelProps) {
   const { toast } = useToast();
 
@@ -61,6 +204,7 @@ export function AlertsPanel({ vehicles, onUnreadCountChange }: AlertsPanelProps)
   const [replyError, setReplyError] = useState<{ id: string; message: string } | null>(null);
   const [customFor, setCustomFor] = useState<string | null>(null);
   const [customText, setCustomText] = useState('');
+  const [mutingId, setMutingId] = useState<string | null>(null);
 
   const load = useCallback(
     async (silent = false) => {
@@ -149,6 +293,24 @@ export function AlertsPanel({ vehicles, onUnreadCountChange }: AlertsPanelProps)
       });
     } finally {
       setReplyingId(null);
+    }
+  };
+
+  const handleMuteScanner = async (alert: OwnerAlertItem) => {
+    if (mutingId) return;
+    setMutingId(alert.id);
+    try {
+      await api.muteAlertScanner(alert.id);
+      setAlerts((current) =>
+        current.map((item) =>
+          item.id === alert.id ? { ...item, isScannerMuted: true } : item,
+        ),
+      );
+      toast('Scanner muted for 24h. Repeat alerts from this device are ignored.', 'success');
+    } catch (err) {
+      toast(errorMessage(err, 'Could not mute this scanner. Please try again.'), 'error');
+    } finally {
+      setMutingId(null);
     }
   };
 
@@ -313,6 +475,19 @@ export function AlertsPanel({ vehicles, onUnreadCountChange }: AlertsPanelProps)
                       </span>
                     </div>
 
+                    {alert.verificationType ? (
+                      <div className="mt-2 flex flex-wrap items-center gap-2">
+                        <AlertTrustBadge alert={alert} />
+                        {alert.verificationType === 'live_camera' && alert.hasProof ? (
+                          <LiveProofThumbnail alert={alert} />
+                        ) : alert.verificationType === 'live_camera' ? (
+                          <span className="text-[10px] font-medium text-ink-muted">
+                            Proof expired
+                          </span>
+                        ) : null}
+                      </div>
+                    ) : null}
+
                     {alert.message ? (
                       <blockquote className="mt-2 rounded-xl border-l-[3px] border-pine/40 bg-cream px-3 py-2 text-xs leading-5 text-ink-soft sm:mt-3 sm:rounded-2xl sm:px-3.5 sm:py-2.5 sm:text-sm sm:leading-6">
                         “{alert.message}”
@@ -444,6 +619,33 @@ export function AlertsPanel({ vehicles, onUnreadCountChange }: AlertsPanelProps)
                         ) : null}
                       </div>
                     )}
+
+                    <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-ink/[0.06] pt-2.5">
+                      <p className="text-[10px] leading-4 text-ink-muted">
+                        Spam or prank? Mute this scanner for 24h.
+                      </p>
+                      {alert.isScannerMuted ? (
+                        <span className="inline-flex items-center gap-1.5 rounded-full border border-pine/15 bg-mint-50 px-2.5 py-1 text-[10px] font-bold text-pine sm:text-[11px]">
+                          <BellOff className="h-3 w-3" aria-hidden="true" />
+                          Muted (24h)
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={mutingId === alert.id}
+                          onClick={() => void handleMuteScanner(alert)}
+                          className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full border border-ink/15 bg-white px-2.5 py-1 text-[10px] font-bold text-ink-muted transition hover:border-ink/30 hover:text-ink disabled:opacity-50 sm:min-h-[32px] sm:text-[11px]"
+                          aria-label={`Mute scanner for ${alert.vehicleLabel} for 24 hours`}
+                        >
+                          {mutingId === alert.id ? (
+                            <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <BellOff className="h-3 w-3" aria-hidden="true" />
+                          )}
+                          Mute Scanner (24h)
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
               </article>

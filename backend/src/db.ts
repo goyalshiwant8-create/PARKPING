@@ -5,11 +5,13 @@ import { Pool, type PoolClient } from 'pg';
 import type {
   AlertReasonCode,
   AlertStatus,
+  AlertVerificationType,
   NotificationChannel,
   OwnerAlertItem,
   OwnerAlertReplyPreview,
   OwnerProfile,
   OwnerVehicle,
+  ParkingSpot,
   PublicAlertStatus,
   PublicScanVehicle,
   QuickReplyCode,
@@ -61,6 +63,10 @@ export interface VehicleRow {
   show_full_plate: number;
   is_active: number;
   paused_message: string | null;
+  parked_lat: number | null;
+  parked_lng: number | null;
+  parked_note: string | null;
+  parked_at: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -99,8 +105,21 @@ export interface AlertRow {
   scanner_view_token: string;
   owner_reply_token: string;
   delivery_channels_json: string;
+  verification_type: AlertVerificationType | null;
+  distance_meters: number | null;
+  proof_data_url: string | null;
+  proof_expires_at: string | null;
+  scanner_hash: string | null;
   created_at: string;
   replied_at: string | null;
+}
+
+export interface BlockedScannerRow {
+  id: string;
+  vehicle_id: string;
+  scanner_hash: string;
+  expires_at: string;
+  created_at: string;
 }
 
 export type DatabaseDialect = 'sqlite' | 'postgres';
@@ -160,6 +179,10 @@ const SCHEMA_SQL = `
     show_full_plate INTEGER NOT NULL DEFAULT 0,
     is_active INTEGER NOT NULL DEFAULT 1,
     paused_message TEXT,
+    parked_lat DOUBLE PRECISION,
+    parked_lng DOUBLE PRECISION,
+    parked_note TEXT,
+    parked_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
@@ -179,12 +202,29 @@ const SCHEMA_SQL = `
     scanner_view_token TEXT NOT NULL,
     owner_reply_token TEXT NOT NULL UNIQUE,
     delivery_channels_json TEXT NOT NULL DEFAULT '["in_app"]',
+    verification_type TEXT,
+    distance_meters INTEGER,
+    proof_data_url TEXT,
+    proof_expires_at TEXT,
+    scanner_hash TEXT,
     created_at TEXT NOT NULL,
     replied_at TEXT
   );
 
   CREATE INDEX IF NOT EXISTS idx_alerts_vehicle_id ON alerts(vehicle_id);
   CREATE INDEX IF NOT EXISTS idx_alerts_owner_reply_token ON alerts(owner_reply_token);
+
+  CREATE TABLE IF NOT EXISTS blocked_scanners (
+    id TEXT PRIMARY KEY,
+    vehicle_id TEXT NOT NULL REFERENCES vehicles(id) ON DELETE CASCADE,
+    scanner_hash TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(vehicle_id, scanner_hash)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_blocked_scanners_vehicle_id ON blocked_scanners(vehicle_id);
+  CREATE INDEX IF NOT EXISTS idx_blocked_scanners_expires_at ON blocked_scanners(expires_at);
 
   CREATE TABLE IF NOT EXISTS telegram_link_codes (
     code TEXT PRIMARY KEY,
@@ -381,6 +421,37 @@ class PostgresDatabase implements Database {
     if (!vehicleCols.rows.some((c) => c.column_name === 'photo_data_url')) {
       await this.pool.query('ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS photo_data_url TEXT');
     }
+    const vehicleParkingColumns: Array<[string, string]> = [
+      ['parked_lat', 'ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS parked_lat DOUBLE PRECISION'],
+      ['parked_lng', 'ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS parked_lng DOUBLE PRECISION'],
+      ['parked_note', 'ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS parked_note TEXT'],
+      ['parked_at', 'ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS parked_at TEXT'],
+    ];
+    for (const [column, ddl] of vehicleParkingColumns) {
+      if (!vehicleCols.rows.some((c) => c.column_name === column)) {
+        await this.pool.query(ddl);
+      }
+    }
+
+    const alertCols = await this.pool.query<{ column_name: string }>(
+      `SELECT column_name FROM information_schema.columns
+       WHERE table_schema = current_schema() AND table_name = 'alerts'`
+    );
+    const alertVerificationColumns: Array<[string, string]> = [
+      ['verification_type', 'ALTER TABLE alerts ADD COLUMN IF NOT EXISTS verification_type TEXT'],
+      ['distance_meters', 'ALTER TABLE alerts ADD COLUMN IF NOT EXISTS distance_meters INTEGER'],
+      ['proof_data_url', 'ALTER TABLE alerts ADD COLUMN IF NOT EXISTS proof_data_url TEXT'],
+      ['proof_expires_at', 'ALTER TABLE alerts ADD COLUMN IF NOT EXISTS proof_expires_at TEXT'],
+      ['scanner_hash', 'ALTER TABLE alerts ADD COLUMN IF NOT EXISTS scanner_hash TEXT'],
+    ];
+    for (const [column, ddl] of alertVerificationColumns) {
+      if (!alertCols.rows.some((c) => c.column_name === column)) {
+        await this.pool.query(ddl);
+      }
+    }
+    await this.pool.query(
+      'CREATE INDEX IF NOT EXISTS idx_alerts_vehicle_scanner ON alerts (vehicle_id, scanner_hash)'
+    );
 
     const supportCols = await this.pool.query<{ column_name: string }>(
       `SELECT column_name FROM information_schema.columns
@@ -515,6 +586,36 @@ function createSqliteDatabase(dbPath: string): Database {
   if (!vehicleCols.some((c) => c.name === 'photo_data_url')) {
     sqlite.exec('ALTER TABLE vehicles ADD COLUMN photo_data_url TEXT;');
   }
+  const sqliteVehicleParkingColumns: Array<[string, string]> = [
+    ['parked_lat', 'REAL'],
+    ['parked_lng', 'REAL'],
+    ['parked_note', 'TEXT'],
+    ['parked_at', 'TEXT'],
+  ];
+  for (const [column, type] of sqliteVehicleParkingColumns) {
+    if (!vehicleCols.some((c) => c.name === column)) {
+      sqlite.exec(`ALTER TABLE vehicles ADD COLUMN ${column} ${type};`);
+    }
+  }
+
+  const alertCols = sqlite.prepare('PRAGMA table_info(alerts)').all() as Array<{
+    name: string;
+  }>;
+  const sqliteAlertVerificationColumns: Array<[string, string]> = [
+    ['verification_type', 'TEXT'],
+    ['distance_meters', 'INTEGER'],
+    ['proof_data_url', 'TEXT'],
+    ['proof_expires_at', 'TEXT'],
+    ['scanner_hash', 'TEXT'],
+  ];
+  for (const [column, type] of sqliteAlertVerificationColumns) {
+    if (!alertCols.some((c) => c.name === column)) {
+      sqlite.exec(`ALTER TABLE alerts ADD COLUMN ${column} ${type};`);
+    }
+  }
+  sqlite.exec(
+    'CREATE INDEX IF NOT EXISTS idx_alerts_vehicle_scanner ON alerts(vehicle_id, scanner_hash);'
+  );
 
   const supportCols = sqlite.prepare('PRAGMA table_info(support_reports)').all() as Array<{
     name: string;
@@ -599,6 +700,49 @@ export function isDatabaseUnavailable(err: unknown): boolean {
   );
 }
 
+export const PROOF_TTL_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Purges expired live-camera proof blobs and expired scanner mutes.
+ * Safe to run repeatedly; called on startup, hourly, and lazily when reading alerts.
+ */
+export async function cleanupExpiredVerificationData(
+  db: Database,
+  now: Date = new Date()
+): Promise<void> {
+  const nowIso = now.toISOString();
+  await db.run(
+    `UPDATE alerts
+     SET proof_data_url = NULL
+     WHERE proof_data_url IS NOT NULL
+       AND proof_expires_at IS NOT NULL
+       AND proof_expires_at < ?`,
+    nowIso
+  );
+  await db.run('DELETE FROM blocked_scanners WHERE expires_at <= ?', nowIso);
+}
+
+export function hasParkingSpot(
+  vehicle: Pick<VehicleRow, 'parked_lat' | 'parked_lng'>
+): boolean {
+  if (vehicle.parked_lat === null || vehicle.parked_lat === undefined) return false;
+  if (vehicle.parked_lng === null || vehicle.parked_lng === undefined) return false;
+  return (
+    Number.isFinite(Number(vehicle.parked_lat)) &&
+    Number.isFinite(Number(vehicle.parked_lng))
+  );
+}
+
+function vehicleParkingSpot(row: VehicleRow): ParkingSpot | null {
+  if (!hasParkingSpot(row)) return null;
+  return {
+    lat: Number(row.parked_lat),
+    lng: Number(row.parked_lng),
+    note: row.parked_note ?? null,
+    savedAt: row.parked_at ?? row.created_at,
+  };
+}
+
 function vehiclePhotoUrl(
   row: Pick<VehicleRow, 'photo_filename' | 'photo_data_url'>
 ): string | null {
@@ -636,6 +780,7 @@ export function toOwnerVehicle(row: VehicleRow): OwnerVehicle {
     showFullPlate: row.show_full_plate === 1,
     isActive: row.is_active === 1,
     pausedMessage: row.paused_message,
+    parkingSpot: vehicleParkingSpot(row),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -659,6 +804,7 @@ export function toPublicScanVehicle(vehicle: VehicleRow, ownerName: string): Pub
     photoUrl: vehiclePhotoUrl(vehicle),
     isActive: vehicle.is_active === 1,
     pausedMessage: vehicle.is_active === 1 ? null : vehicle.paused_message,
+    requiresLocationMatch: hasParkingSpot(vehicle),
     presetReasons: PRESET_REASONS.map((r) => ({ ...r })),
   };
 }
@@ -684,10 +830,24 @@ export function toPublicAlertStatus(row: AlertRow): PublicAlertStatus {
   };
 }
 
+export interface ToOwnerAlertOptions {
+  isScannerMuted?: boolean;
+  now?: Date;
+}
+
+function isProofActive(alert: AlertRow, nowMs: number): boolean {
+  if (!alert.proof_data_url || !alert.proof_expires_at) return false;
+  const expiresMs = Date.parse(alert.proof_expires_at);
+  return Number.isFinite(expiresMs) && expiresMs > nowMs;
+}
+
 export function toOwnerAlertItem(
   alert: AlertRow,
-  vehicle: Pick<VehicleRow, 'vehicle_label' | 'plate_number' | 'public_tag'>
+  vehicle: Pick<VehicleRow, 'vehicle_label' | 'plate_number' | 'public_tag'>,
+  options: ToOwnerAlertOptions = {}
 ): OwnerAlertItem {
+  const nowMs = (options.now ?? new Date()).getTime();
+  const distance = alert.distance_meters;
   return {
     id: alert.id,
     vehicleId: alert.vehicle_id,
@@ -701,6 +861,14 @@ export function toOwnerAlertItem(
     quickReplyCode: alert.quick_reply_code,
     ownerReplyText: alert.owner_reply_text,
     deliveryChannels: parseChannelsJson(alert.delivery_channels_json),
+    verificationType: alert.verification_type ?? null,
+    distanceMeters:
+      distance === null || distance === undefined || !Number.isFinite(Number(distance))
+        ? null
+        : Math.round(Number(distance)),
+    hasProof: isProofActive(alert, nowMs),
+    proofExpiresAt: alert.proof_expires_at ?? null,
+    isScannerMuted: Boolean(options.isScannerMuted),
     createdAt: alert.created_at,
     repliedAt: alert.replied_at,
   };
