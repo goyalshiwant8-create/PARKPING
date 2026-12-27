@@ -5,15 +5,18 @@ export interface GeoCoords {
 }
 
 /**
- * Fetches the device's current coordinates reliably across desktop, iOS, and
- * Android (including OxygenOS / ColorOS / Realme / Xiaomi devices indoors).
+ * Fetches the device's current coordinates with a single non-conflicting call
+ * first (avoiding Chromium/Android WebView bugs when getCurrentPosition and
+ * watchPosition run concurrently).
  *
- * Runs high-accuracy GPS and fast network/fused location in parallel:
- * - If a high-accuracy fix arrives first (or within a short grace window), we
- *   return it immediately.
- * - If only a network/cached fix arrives (e.g. cold GPS indoors, low battery),
- *   we return it after a brief wait instead of timing out.
- * - Permission denial (`code === 1`) rejects immediately.
+ * Strategy:
+ * 1. Request fused/network location (`enableHighAccuracy: false`, `maximumAge: 5m`,
+ *    `timeout: 12s`). On Android with Google Location Accuracy on, this returns
+ *    a Wi-Fi/cell/fused fix in <1s and triggers the permission prompt cleanly.
+ * 2. If the returned fix is very coarse (> 180m), try one brief high-accuracy
+ *    refinement (6s) and fall back to the coarse fix if GPS times out.
+ * 3. If step 1 fails with non-permission error (timeout/unavailable), try one
+ *    high-accuracy GPS call (10s).
  */
 export function getCurrentCoords(): Promise<GeoCoords> {
   return new Promise((resolve, reject) => {
@@ -22,108 +25,74 @@ export function getCurrentCoords(): Promise<GeoCoords> {
       return;
     }
 
-    let settled = false;
-    let fallbackFix: GeoCoords | null = null;
-    let fallbackTimer: number | undefined;
-    let hardTimer: number | undefined;
-    let highWatchId: number | null = null;
-    let lowFailed = false;
-    let highFailed = false;
-    let lastError: unknown = { code: 3, message: 'Location request timed out' };
-
-    const cleanup = () => {
-      if (fallbackTimer !== undefined) window.clearTimeout(fallbackTimer);
-      if (hardTimer !== undefined) window.clearTimeout(hardTimer);
-      if (highWatchId !== null) {
-        try {
-          navigator.geolocation.clearWatch(highWatchId);
-        } catch {
-          /* ignore */
-        }
-        highWatchId = null;
-      }
-    };
-
-    const finishOk = (coords: GeoCoords) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve(coords);
-    };
-
-    const finishErr = (err: unknown) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(err);
-    };
-
     const toCoords = (pos: GeolocationPosition): GeoCoords => ({
       lat: pos.coords.latitude,
       lng: pos.coords.longitude,
       accuracy: Number.isFinite(pos.coords.accuracy) ? pos.coords.accuracy : null,
     });
 
-    const isPermissionDenied = (err: unknown): boolean =>
-      Boolean(err && typeof err === 'object' && 'code' in err && Number((err as { code?: unknown }).code) === 1);
-
-    const handleFailure = (err: unknown, isHigh: boolean) => {
-      if (settled) return;
-      if (isPermissionDenied(err)) {
-        finishErr(err);
-        return;
-      }
-      lastError = err;
-      if (isHigh) highFailed = true;
-      else lowFailed = true;
-
-      if (fallbackFix && highFailed) {
-        finishOk(fallbackFix);
-        return;
-      }
-      if (lowFailed && highFailed) {
-        finishErr(lastError);
-      }
-    };
-
-    // Overall safety ceiling so the UI never hangs indefinitely.
-    hardTimer = window.setTimeout(() => {
-      if (fallbackFix) finishOk(fallbackFix);
-      else finishErr({ code: 3, message: 'Location request timed out' });
-    }, 12_000);
-
-    // 1. Fast network/fused/cached location (resolves in <1s indoors on Android).
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        if (settled) return;
-        const coords = toCoords(pos);
-        // Prefer an accurate fix right away; otherwise wait briefly for GPS.
-        if (coords.accuracy !== null && coords.accuracy <= 100) {
-          finishOk(coords);
-          return;
-        }
-        fallbackFix = coords;
-        if (highFailed) {
-          finishOk(coords);
-          return;
-        }
-        fallbackTimer = window.setTimeout(() => {
-          if (fallbackFix) finishOk(fallbackFix);
-        }, 2_500);
-      },
-      (err) => handleFailure(err, false),
-      { enableHighAccuracy: false, timeout: 8_000, maximumAge: 300_000 },
-    );
-
-    // 2. High-accuracy GPS watch in parallel.
-    try {
-      highWatchId = navigator.geolocation.watchPosition(
-        (pos) => finishOk(toCoords(pos)),
-        (err) => handleFailure(err, true),
-        { enableHighAccuracy: true, timeout: 10_000, maximumAge: 60_000 },
+    const isDenied = (err: unknown): boolean =>
+      Boolean(
+        err &&
+          typeof err === 'object' &&
+          'code' in err &&
+          Number((err as { code?: unknown }).code) === 1,
       );
-    } catch (err) {
-      handleFailure(err, true);
-    }
+
+    const once = (
+      options: PositionOptions,
+      safetyMs: number,
+    ): Promise<GeoCoords> =>
+      new Promise((res, rej) => {
+        let settled = false;
+        const timer = window.setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          rej({ code: 3, message: 'Location request timed out' });
+        }, safetyMs);
+
+        try {
+          navigator.geolocation.getCurrentPosition(
+            (pos) => {
+              if (settled) return;
+              settled = true;
+              window.clearTimeout(timer);
+              res(toCoords(pos));
+            },
+            (err) => {
+              if (settled) return;
+              settled = true;
+              window.clearTimeout(timer);
+              rej(err);
+            },
+            options,
+          );
+        } catch (err) {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timer);
+          rej(err);
+        }
+      });
+
+    void once({ enableHighAccuracy: false, timeout: 12_000, maximumAge: 300_000 }, 13_000)
+      .then((coarse) => {
+        if (coarse.accuracy === null || coarse.accuracy <= 180) {
+          resolve(coarse);
+          return;
+        }
+        void once({ enableHighAccuracy: true, timeout: 6_000, maximumAge: 60_000 }, 7_000)
+          .then((sharp) => resolve(sharp))
+          .catch(() => resolve(coarse));
+      })
+      .catch((err) => {
+        if (isDenied(err)) {
+          reject(err);
+          return;
+        }
+        void once({ enableHighAccuracy: true, timeout: 10_000, maximumAge: 60_000 }, 11_000)
+          .then((gps) => resolve(gps))
+          .catch((fallbackErr) => reject(fallbackErr));
+      });
   });
 }
