@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import type { OwnerVehicle } from '../lib/types';
 import { assetUrl } from '../lib/api';
+import { getCurrentCoords } from '../lib/geolocation';
 import { VEHICLE_TYPE_LABEL } from '../lib/constants';
 import { cn } from '../lib/cn';
 import { timeAgo } from '../lib/format';
@@ -101,29 +102,24 @@ export function VehicleCard({
     setSpotLng(null);
     setSpotAccuracy(null);
 
-    if (!('geolocation' in navigator) || !navigator.geolocation) {
-      setLocating(false);
-      setLocationError(
-        'Location is not available in this browser. Open ParkPing on your phone to save your spot.',
-      );
-      return;
-    }
-
-    navigator.geolocation.getCurrentPosition(
-      (position) => {
+    void getCurrentCoords()
+      .then((coords) => {
         if (geoRequestRef.current !== requestId) return;
-        setSpotLat(position.coords.latitude);
-        setSpotLng(position.coords.longitude);
-        setSpotAccuracy(position.coords.accuracy ?? null);
+        setSpotLat(coords.lat);
+        setSpotLng(coords.lng);
+        setSpotAccuracy(coords.accuracy);
         setLocating(false);
-      },
-      (error) => {
+      })
+      .catch((error: unknown) => {
         if (geoRequestRef.current !== requestId) return;
         setLocating(false);
-        setLocationError(locationErrorMessage(error));
-      },
-      { enableHighAccuracy: true, timeout: 15_000, maximumAge: 0 },
-    );
+        const geoErr = error as GeolocationPositionError;
+        setLocationError(
+          geoErr && typeof geoErr.code === 'number' && geoErr.code >= 1 && geoErr.code <= 3
+            ? locationErrorMessage(geoErr)
+            : 'Location is not available in this browser. Open ParkPing on your phone to save your spot.',
+        );
+      });
   };
 
   const openSpotModal = () => {

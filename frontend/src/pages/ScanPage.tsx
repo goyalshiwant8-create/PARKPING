@@ -52,6 +52,7 @@ import {
 } from '../components/ui';
 import { Logo, Plate, PrivacyPill, reasonIcon, vehicleIcon } from '../components/brand';
 import { LiveCameraCapture } from '../components/LiveCameraCapture';
+import { getCurrentCoords } from '../lib/geolocation';
 
 function gpsErrorMessage(error: unknown): string {
   const code =
@@ -299,42 +300,14 @@ export default function ScanPage() {
     };
   }, [activeAlert, qrToken, vehicle]);
 
-  const locateScanner = (): Promise<{ lat: number; lng: number }> => {
+  const locateScanner = async (): Promise<{ lat: number; lng: number }> => {
     const requestId = geoRequestRef.current + 1;
     geoRequestRef.current = requestId;
-    return new Promise((resolve, reject) => {
-      if (typeof navigator === 'undefined' || !navigator.geolocation) {
-        reject(new Error('GEOLOCATION_UNAVAILABLE'));
-        return;
-      }
-      let settled = false;
-      let safetyTimer: number | undefined;
-      const finish = (callback: () => void) => {
-        if (settled) return;
-        settled = true;
-        if (safetyTimer !== undefined) window.clearTimeout(safetyTimer);
-        if (requestId !== geoRequestRef.current) {
-          reject(new Error('STALE_LOCATION_REQUEST'));
-          return;
-        }
-        callback();
-      };
-      safetyTimer = window.setTimeout(() => {
-        finish(() => reject({ code: 3 }));
-      }, 16_000);
-      navigator.geolocation.getCurrentPosition(
-        (position) => {
-          finish(() =>
-            resolve({
-              lat: position.coords.latitude,
-              lng: position.coords.longitude,
-            }),
-          );
-        },
-        (error) => finish(() => reject(error)),
-        { enableHighAccuracy: true, timeout: 15_000, maximumAge: 0 },
-      );
-    });
+    const coords = await getCurrentCoords();
+    if (requestId !== geoRequestRef.current) {
+      throw new Error('STALE_LOCATION_REQUEST');
+    }
+    return { lat: coords.lat, lng: coords.lng };
   };
 
   const submitAlert = async (
@@ -981,7 +954,7 @@ export default function ScanPage() {
                         ? 'Checking your location…'
                         : useCameraVerification
                           ? 'Send private alert'
-                          : 'Verify Location & Send Alert'}
+                          : 'Verify & Send Alert'}
                   </Button>
 
                   {useCameraVerification && !cameraProof ? (
