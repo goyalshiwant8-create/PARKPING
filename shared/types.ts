@@ -9,9 +9,18 @@ export type AlertReasonCode =
   | 'window_open'
   | 'tow_warning'
   | 'emergency'
-  | 'other';
+  | 'other'
+  | 'voice_call';
 
 export type AlertStatus = 'sent' | 'acknowledged' | 'replied';
+
+export type CallStatus = 'ringing' | 'connected' | 'missed' | 'declined' | 'ended';
+
+export interface CallIceServer {
+  urls: string | string[];
+  username?: string;
+  credential?: string;
+}
 
 export type QuickReplyCode =
   | 'coming_2_min'
@@ -40,6 +49,8 @@ export interface OwnerProfile {
   notifyEmail: boolean;
   notifyPush: boolean;
   notifyInApp: boolean;
+  allowVoiceCalls: boolean;
+  autoRecordCalls: boolean;
   createdAt: string;
 }
 
@@ -101,6 +112,8 @@ export interface PublicScanVehicle {
   pausedMessage: string | null;
   /** True when the owner saved a parking spot; coordinates are never exposed publicly. */
   requiresLocationMatch: boolean;
+  /** True when the owner allows free private in-app voice calls. */
+  allowVoiceCalls: boolean;
   presetReasons: PresetReasonOption[];
 }
 
@@ -149,9 +162,41 @@ export interface OwnerAlertItem {
   distanceMeters: number | null;
   hasProof: boolean;
   proofExpiresAt: string | null;
+  callStatus: CallStatus | null;
+  callDurationSec: number | null;
+  /** True when an unexpired recording exists; raw audio is never inlined in list responses. */
+  hasRecording: boolean;
+  recordingExpiresAt: string | null;
   isScannerMuted: boolean;
   createdAt: string;
   repliedAt: string | null;
+}
+
+export interface CreateCallResponse {
+  roomId: string;
+  scannerToken: string;
+  alertId: string;
+  iceServers: CallIceServer[];
+}
+
+export interface IncomingCallInfo {
+  roomId: string;
+  ownerToken: string;
+  alertId: string;
+  vehicleLabel: string;
+  createdAt: string;
+  iceServers: CallIceServer[];
+}
+
+export interface IncomingCallResponse {
+  call: IncomingCallInfo | null;
+}
+
+export interface CallRecordingUploadResponse {
+  ok: true;
+  hasRecording: boolean;
+  recordingExpiresAt: string;
+  callDurationSec: number | null;
 }
 
 export interface MuteScannerResponse {

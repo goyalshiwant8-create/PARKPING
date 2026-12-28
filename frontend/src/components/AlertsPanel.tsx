@@ -5,13 +5,16 @@ import {
   Camera,
   CheckCircle2,
   Clock3,
+  Download,
   Inbox,
   Loader2,
   MapPin,
   MessageSquare,
+  PhoneCall,
   RefreshCw,
   Send,
   ShieldCheck,
+  Trash2,
   X,
   ZoomIn,
 } from 'lucide-react';
@@ -24,7 +27,7 @@ import {
   quickReplyLabel,
 } from '../lib/constants';
 import { cn } from '../lib/cn';
-import { formatDateTime, timeAgo } from '../lib/format';
+import { formatCallDuration, formatDateTime, timeAgo } from '../lib/format';
 import { useToast } from '../context/ToastContext';
 import {
   Badge,
@@ -51,6 +54,173 @@ const STATUS_META: Record<
   acknowledged: { label: 'Seen by owner', tone: 'info' },
   replied: { label: 'Replied', tone: 'success' },
 };
+
+function callStatusBadge(
+  alert: OwnerAlertItem,
+): { label: string; tone: BadgeTone; dot?: boolean } | null {
+  switch (alert.callStatus) {
+    case 'ringing':
+      return { label: 'Ringing…', tone: 'warning', dot: true };
+    case 'connected':
+      return {
+        label:
+          alert.callDurationSec !== null && alert.callDurationSec !== undefined
+            ? `Answered · ${formatCallDuration(alert.callDurationSec)}`
+            : 'Answered',
+        tone: 'success',
+        dot: true,
+      };
+    case 'ended':
+      return {
+        label:
+          alert.callDurationSec !== null && alert.callDurationSec !== undefined
+            ? `Answered · ${formatCallDuration(alert.callDurationSec)}`
+            : 'Answered',
+        tone: 'success',
+      };
+    case 'missed':
+      return { label: 'Missed Call', tone: 'danger' };
+    case 'declined':
+      return { label: 'Declined', tone: 'neutral' };
+    default:
+      return null;
+  }
+}
+
+function audioExtension(mimeType: string): string {
+  const base = mimeType.split(';')[0]?.trim().toLowerCase() ?? '';
+  if (base === 'audio/mp4') return 'm4a';
+  if (base === 'audio/ogg') return 'ogg';
+  if (base === 'audio/mpeg') return 'mp3';
+  return 'webm';
+}
+
+function CallRecordingPlayer({
+  alert,
+  onDeleted,
+}: {
+  alert: OwnerAlertItem;
+  onDeleted: (alertId: string) => void;
+}) {
+  const { toast } = useToast();
+  const [recording, setRecording] = useState<{ url: string; mime: string } | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+
+  useEffect(() => {
+    if (!alert.hasRecording) {
+      setRecording(null);
+      setLoading(false);
+      setFailed(false);
+      return;
+    }
+
+    let cancelled = false;
+    let objectUrl: string | null = null;
+    setLoading(true);
+    setFailed(false);
+    setRecording(null);
+
+    api
+      .getCallRecording(alert.id)
+      .then((blob) => {
+        if (cancelled) return;
+        objectUrl = URL.createObjectURL(blob);
+        setRecording({ url: objectUrl, mime: blob.type || 'audio/webm' });
+        setLoading(false);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setFailed(true);
+        setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [alert.id, alert.hasRecording, alert.recordingExpiresAt]);
+
+  const handleDelete = async () => {
+    if (deleting) return;
+    setDeleting(true);
+    try {
+      await api.deleteCallRecording(alert.id);
+      setRecording(null);
+      onDeleted(alert.id);
+      toast('Call recording deleted.', 'success');
+    } catch (err) {
+      toast(errorMessage(err, 'Could not delete this recording. Please try again.'), 'error');
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  return (
+    <div className="mt-3 rounded-2xl border border-pine/15 bg-mint-50/70 p-3 sm:mt-4 sm:p-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="flex items-center gap-1.5 text-[11px] font-bold text-pine">
+          <PhoneCall className="h-3.5 w-3.5" aria-hidden="true" />
+          Call recording
+        </p>
+        <span className="text-[10px] font-medium text-ink-muted">
+          Auto-deletes in 7 days
+          {alert.recordingExpiresAt ? ` · ${formatDateTime(alert.recordingExpiresAt)}` : ''}
+        </span>
+      </div>
+
+      {loading ? (
+        <p className="mt-2.5 flex items-center gap-1.5 text-[11px] font-medium text-ink-muted">
+          <Loader2 className="h-3.5 w-3.5 animate-spin text-pine" aria-hidden="true" />
+          Loading private recording…
+        </p>
+      ) : failed || !recording ? (
+        <p className="mt-2.5 text-[11px] font-medium text-ink-muted">
+          This recording is no longer available.
+        </p>
+      ) : (
+        <>
+          <audio
+            controls
+            preload="metadata"
+            src={recording.url}
+            className="mt-2.5 h-10 w-full accent-[#0E5A43]"
+          >
+            Your browser does not support inline audio playback.
+          </audio>
+          <div className="mt-2.5 flex flex-wrap items-center gap-2">
+            <a
+              href={recording.url}
+              download={`parkping-call-${alert.id}.${audioExtension(recording.mime)}`}
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full border border-pine/20 bg-white px-3 py-1.5 text-[11px] font-bold text-pine transition hover:border-pine/40 hover:bg-mint-50"
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              Download
+            </a>
+            <button
+              type="button"
+              disabled={deleting}
+              onClick={() => void handleDelete()}
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full border border-coral/20 bg-white px-3 py-1.5 text-[11px] font-bold text-[#A83A24] transition hover:bg-coral-soft disabled:opacity-50"
+            >
+              {deleting ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              Delete Recording
+            </button>
+          </div>
+        </>
+      )}
+      <p className="mt-2 flex items-center gap-1.5 text-[10px] leading-4 text-ink-muted">
+        <ShieldCheck className="h-3 w-3 shrink-0 text-pine" aria-hidden="true" />
+        Private to you. Never shown on public scan pages.
+      </p>
+    </div>
+  );
+}
 
 function AlertTrustBadge({ alert }: { alert: OwnerAlertItem }) {
   if (alert.verificationType === 'gps_verified') {
@@ -296,6 +466,16 @@ export function AlertsPanel({ vehicles, onUnreadCountChange }: AlertsPanelProps)
     }
   };
 
+  const handleRecordingDeleted = (alertId: string) => {
+    setAlerts((current) =>
+      current.map((item) =>
+        item.id === alertId
+          ? { ...item, hasRecording: false, recordingExpiresAt: null }
+          : item,
+      ),
+    );
+  };
+
   const handleMuteScanner = async (alert: OwnerAlertItem) => {
     if (mutingId) return;
     setMutingId(alert.id);
@@ -431,6 +611,7 @@ export function AlertsPanel({ vehicles, onUnreadCountChange }: AlertsPanelProps)
             const meta = REASON_META[alert.reasonCode];
             const Icon = reasonIcon(alert.reasonCode);
             const status = STATUS_META[alert.status] ?? STATUS_META.sent;
+            const voiceCallStatus = alert.reasonCode === 'voice_call' ? callStatusBadge(alert) : null;
             const isCustom = customFor === alert.id;
             const replyText = alert.ownerReplyText || quickReplyLabel(alert.quickReplyCode);
             const busy = replyingId === alert.id;
@@ -456,8 +637,16 @@ export function AlertsPanel({ vehicles, onUnreadCountChange }: AlertsPanelProps)
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                       <h3 className="text-sm font-bold text-ink">{meta.label}</h3>
-                      {meta.urgent ? <Badge tone="danger">Urgent</Badge> : null}
-                      <Badge tone={status.tone}>{status.label}</Badge>
+                      {meta.urgent && alert.reasonCode !== 'voice_call' ? (
+                        <Badge tone="danger">Urgent</Badge>
+                      ) : null}
+                      {voiceCallStatus ? (
+                        <Badge tone={voiceCallStatus.tone} dot={voiceCallStatus.dot}>
+                          {voiceCallStatus.label}
+                        </Badge>
+                      ) : (
+                        <Badge tone={status.tone}>{status.label}</Badge>
+                      )}
                       <span
                         className="ml-auto flex items-center gap-1 text-[10px] font-medium text-ink-muted sm:text-[11px]"
                         title={formatDateTime(alert.createdAt)}
@@ -501,6 +690,10 @@ export function AlertsPanel({ vehicles, onUnreadCountChange }: AlertsPanelProps)
                       </p>
                     ) : null}
 
+                    {alert.reasonCode === 'voice_call' && alert.hasRecording ? (
+                      <CallRecordingPlayer alert={alert} onDeleted={handleRecordingDeleted} />
+                    ) : null}
+
                     <div className="mt-2 flex flex-wrap items-center gap-1.5 sm:mt-3">
                       <span className="text-[10px] font-bold uppercase tracking-[0.14em] text-ink-muted">
                         Delivered
@@ -532,6 +725,13 @@ export function AlertsPanel({ vehicles, onUnreadCountChange }: AlertsPanelProps)
                             </p>
                           ) : null}
                         </div>
+                      </div>
+                    ) : alert.reasonCode === 'voice_call' ? (
+                      <div className="mt-2.5 flex items-start gap-2.5 rounded-2xl border border-pine/15 bg-mint-50 px-3 py-2.5 sm:mt-4 sm:px-3.5 sm:py-3">
+                        <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-pine" aria-hidden="true" />
+                        <p className="text-[11px] leading-5 text-ink-soft">
+                          Private in-app voice call — no phone number was shared with the scanner.
+                        </p>
                       </div>
                     ) : (
                       <div className="mt-2.5 rounded-2xl border border-ink/10 bg-cream p-2.5 sm:mt-4 sm:p-3">

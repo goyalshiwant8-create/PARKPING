@@ -578,11 +578,24 @@ export function createAuthRouter(
         data.notifyInApp !== undefined ? (data.notifyInApp ? 1 : 0) : current.notify_in_app;
       const nextNotifyPush =
         data.notifyPush !== undefined ? (data.notifyPush ? 1 : 0) : current.notify_push;
+      const nextAllowVoiceCalls =
+        data.allowVoiceCalls !== undefined
+          ? data.allowVoiceCalls
+            ? 1
+            : 0
+          : current.allow_voice_calls;
+      const nextAutoRecordCalls =
+        data.autoRecordCalls !== undefined
+          ? data.autoRecordCalls
+            ? 1
+            : 0
+          : current.auto_record_calls;
 
       await db.run(
         `UPDATE users SET
           name = ?, email = ?, telegram_chat_id = ?,
-          notify_telegram = ?, notify_email = ?, notify_push = ?, notify_in_app = ?
+          notify_telegram = ?, notify_email = ?, notify_push = ?, notify_in_app = ?,
+          allow_voice_calls = ?, auto_record_calls = ?
         WHERE id = ?`,
         nextName,
         nextEmail,
@@ -591,6 +604,8 @@ export function createAuthRouter(
         nextNotifyEmail,
         nextNotifyPush,
         nextNotifyInApp,
+        nextAllowVoiceCalls,
+        nextAutoRecordCalls,
         current.id
       );
 

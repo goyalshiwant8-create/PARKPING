@@ -13,6 +13,7 @@ import {
   Lock,
   MapPin,
   Pause,
+  PhoneCall,
   RefreshCw,
   Send,
   ShieldCheck,
@@ -20,6 +21,7 @@ import {
 } from 'lucide-react';
 import type {
   AlertReasonCode,
+  CallIceServer,
   CreateScanAlertRequest,
   NotificationChannel,
   PublicAlertStatus,
@@ -53,6 +55,7 @@ import {
 } from '../components/ui';
 import { Logo, Plate, PrivacyPill, reasonIcon, vehicleIcon } from '../components/brand';
 import { LiveCameraCapture } from '../components/LiveCameraCapture';
+import { CallModal } from '../components/CallModal';
 import { getCurrentCoords } from '../lib/geolocation';
 
 function gpsErrorMessage(error: unknown): string {
@@ -87,6 +90,14 @@ interface LoadFailure {
 }
 
 const STORAGE_PREFIX = 'parkping_scan_alert:';
+
+interface ScannerCallSession {
+  roomId: string;
+  token: string;
+  alertId: string;
+  vehicleLabel: string;
+  iceServers: CallIceServer[];
+}
 
 function isReasonCode(value: unknown): value is AlertReasonCode {
   return typeof value === 'string' && Object.prototype.hasOwnProperty.call(REASON_META, value);
@@ -162,6 +173,10 @@ export default function ScanPage() {
   const [alertStatus, setAlertStatus] = useState<PublicAlertStatus | null>(null);
   const [pollError, setPollError] = useState<string | null>(null);
 
+  const [startingCall, setStartingCall] = useState(false);
+  const [callError, setCallError] = useState<string | null>(null);
+  const [callSession, setCallSession] = useState<ScannerCallSession | null>(null);
+
   const isAndroid =
     typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent || '');
   const chromeIntentUrl =
@@ -192,6 +207,9 @@ export default function ScanPage() {
     setCameraProof(null);
     setPollError(null);
     setAlertStatus(null);
+    setStartingCall(false);
+    setCallError(null);
+    setCallSession(null);
     setActiveAlert(qrToken ? readStoredAlert(qrToken) : null);
   }, [qrToken]);
 
@@ -471,6 +489,50 @@ export default function ScanPage() {
     setCameraProof(null);
   };
 
+  const handleStartCall = async () => {
+    if (
+      !vehicle ||
+      !qrToken ||
+      startingCall ||
+      !vehicle.isActive ||
+      !vehicle.allowVoiceCalls
+    ) {
+      return;
+    }
+    setStartingCall(true);
+    setCallError(null);
+    try {
+      const response = await api.startScanCall(qrToken);
+      setCallSession({
+        roomId: response.roomId,
+        token: response.scannerToken,
+        alertId: response.alertId,
+        vehicleLabel: vehicle.vehicleLabel,
+        iceServers: response.iceServers,
+      });
+    } catch (error: unknown) {
+      if (isApiError(error) && error.code === 'QR_PAUSED') {
+        setCallError(errorMessage(error, 'Calls are paused for this vehicle.'));
+        setReloadKey((value) => value + 1);
+      } else if (isApiError(error) && error.code === 'VOICE_CALLS_DISABLED') {
+        setCallError(errorMessage(error, 'The owner has disabled private voice calls.'));
+        setReloadKey((value) => value + 1);
+      } else if (isApiError(error) && error.code === 'RATE_LIMITED') {
+        setCallError(
+          errorMessage(error, 'You already called this vehicle recently. Please wait a bit.'),
+        );
+      } else {
+        setCallError(
+          isServerWakeUpError(error)
+            ? 'The ParkPing server is waking up. Please try again in a moment.'
+            : errorMessage(error, 'Could not start the private call. Please try again.'),
+        );
+      }
+    } finally {
+      setStartingCall(false);
+    }
+  };
+
   const handleSendAnother = () => {
     if (qrToken) clearStoredAlert(qrToken);
     geoRequestRef.current += 1;
@@ -633,6 +695,62 @@ export default function ScanPage() {
                     </p>
                   </div>
                 </div>
+              ) : null}
+
+              {vehicle.isActive && vehicle.allowVoiceCalls ? (
+                <section className="overflow-hidden rounded-4xl border border-[#14532d]/20 bg-gradient-to-br from-[#14532d] via-[#14532d] to-[#0f3d22] p-4 text-[#f8f6f0] shadow-card sm:p-5">
+                  <div className="flex items-start gap-3">
+                    <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-[#d9f27c] text-[#14532d] shadow-sm">
+                      <PhoneCall className="h-5 w-5" aria-hidden="true" />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-[10px] font-bold uppercase tracking-[0.16em] text-[#d9f27c]">
+                        Talk privately, free
+                      </p>
+                      <h2 className="mt-1 font-display text-lg font-extrabold leading-tight tracking-tight text-[#f8f6f0]">
+                        Free Private Call
+                      </h2>
+                      <p className="mt-1.5 text-[11px] leading-5 text-[#f8f6f0]/75">
+                        Ring the owner directly in their ParkPing app. No phone number is ever
+                        exchanged.
+                      </p>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={startingCall}
+                    onClick={() => void handleStartCall()}
+                    className="mt-4 inline-flex h-12 w-full items-center justify-center gap-2 rounded-full bg-[#d9f27c] px-5 text-sm font-extrabold text-[#14532d] shadow-[0_12px_26px_-14px_rgba(217,242,124,0.85)] transition hover:bg-[#c8e665] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-70"
+                  >
+                    {startingCall ? (
+                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <PhoneCall className="h-4 w-4" aria-hidden="true" />
+                    )}
+                    {startingCall ? 'Starting private call…' : 'Free Private Call'}
+                  </button>
+
+                  {callError ? (
+                    <p
+                      role="alert"
+                      className="mt-2.5 rounded-2xl border border-red-300/25 bg-red-950/30 px-3.5 py-2.5 text-[11px] font-medium leading-5 text-red-50"
+                    >
+                      {callError}
+                    </p>
+                  ) : null}
+
+                  <p className="mt-2.5 flex items-start justify-center gap-1.5 text-center text-[10px] font-medium leading-4 text-[#f8f6f0]/75">
+                    <ShieldCheck
+                      className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#d9f27c]"
+                      aria-hidden="true"
+                    />
+                    <span>
+                      Zero phone numbers shared. Calls may be recorded for safety (7-day
+                      auto-delete).
+                    </span>
+                  </p>
+                </section>
               ) : null}
 
               {activeAlert ? (
@@ -1025,6 +1143,18 @@ export default function ScanPage() {
           ParkPing never shares your phone number or email with scanners.
         </footer>
       </div>
+
+      <CallModal
+        open={Boolean(callSession)}
+        role="scanner"
+        roomId={callSession?.roomId ?? ''}
+        token={callSession?.token ?? ''}
+        alertId={callSession?.alertId ?? ''}
+        vehicleLabel={callSession?.vehicleLabel ?? vehicle?.vehicleLabel ?? ''}
+        iceServers={callSession?.iceServers}
+        onClose={() => setCallSession(null)}
+        onSendTextInstead={() => setCallSession(null)}
+      />
     </div>
   );
 }

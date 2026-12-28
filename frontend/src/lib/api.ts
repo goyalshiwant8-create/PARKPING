@@ -1,8 +1,11 @@
 import type {
   ApiErrorResponse,
   AuthSuccessResponse,
+  CallRecordingUploadResponse,
+  CreateCallResponse,
   CreateScanAlertRequest,
   CreateScanAlertResponse,
+  IncomingCallResponse,
   OnboardingResponse,
   MuteScannerResponse,
   OwnerAlertItem,
@@ -326,6 +329,8 @@ export interface UpdatePreferencesInput {
   notifyEmail?: boolean;
   notifyPush?: boolean;
   notifyInApp?: boolean;
+  allowVoiceCalls?: boolean;
+  autoRecordCalls?: boolean;
 }
 
 export interface CreateVehicleInput {
@@ -576,7 +581,16 @@ export const api = {
     );
   },
 
+  /** Starts a free private call room for this scanned QR (no login needed). */
+  startScanCall: (token: string) =>
+    request<CreateCallResponse>(`/api/scan/${encodeURIComponent(token)}/call`, {
+      method: 'POST',
+      auth: false,
+    }),
+
   /* Owner alerts + two-way replies */
+  getIncomingCall: () =>
+    request<IncomingCallResponse>('/api/alerts/incoming-call'),
   getAlerts: (params: { vehicleId?: string; unreadOnly?: boolean } = {}) => {
     const query = new URLSearchParams();
     if (params.vehicleId) query.set('vehicleId', params.vehicleId);
@@ -629,6 +643,72 @@ export const api = {
     request<MuteScannerResponse>(
       `/api/alerts/${encodeURIComponent(alertId)}/mute-scanner`,
       { method: 'POST' },
+    ),
+
+  uploadCallRecording: (alertId: string, recording: Blob, durationSec?: number | null) => {
+    const form = new FormData();
+    const rawType = recording.type || 'audio/webm';
+    const extension = rawType.includes('mp4')
+      ? 'm4a'
+      : rawType.includes('ogg')
+        ? 'ogg'
+        : rawType.includes('mpeg')
+          ? 'mp3'
+          : 'webm';
+    form.append('recording', recording, `call-recording.${extension}`);
+    if (typeof durationSec === 'number' && Number.isFinite(durationSec)) {
+      form.append('durationSec', String(Math.max(0, Math.min(180, Math.round(durationSec)))));
+    }
+    return request<CallRecordingUploadResponse>(
+      `/api/alerts/${encodeURIComponent(alertId)}/call-recording`,
+      { method: 'POST', body: form },
+    );
+  },
+
+  getCallRecording: async (alertId: string): Promise<Blob> => {
+    const headers = new Headers({ Accept: 'audio/*' });
+    const token = getStoredToken();
+    if (token) headers.set('Authorization', `Bearer ${token}`);
+    let response: Response;
+    try {
+      response = await fetch(apiUrl(`/api/alerts/${encodeURIComponent(alertId)}/call-recording`), {
+        headers,
+        credentials: 'include',
+      });
+    } catch {
+      throw new ApiError(
+        0,
+        'NETWORK_ERROR',
+        'Could not reach the ParkPing server. Check your connection and try again.',
+      );
+    }
+    if (!response.ok) {
+      let errorBody: ApiErrorResponse['error'] | undefined;
+      try {
+        const text = await response.text();
+        if (text) {
+          const parsed = JSON.parse(text) as ApiErrorResponse;
+          errorBody = parsed.error;
+        }
+      } catch {
+        /* ignore malformed error body */
+      }
+      throw new ApiError(
+        response.status,
+        errorBody?.code ?? `HTTP_${response.status}`,
+        errorBody?.message ??
+          (response.status === 404
+            ? 'Call recording is no longer available.'
+            : 'Could not load call recording.'),
+      );
+    }
+    return response.blob();
+  },
+
+  deleteCallRecording: (alertId: string) =>
+    request<{ ok: true; hasRecording: boolean; recordingExpiresAt: null }>(
+      `/api/alerts/${encodeURIComponent(alertId)}/call-recording`,
+      { method: 'DELETE' },
     ),
 
   getReplyPreview: (replyToken: string) => {

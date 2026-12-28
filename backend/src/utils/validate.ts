@@ -2,7 +2,7 @@ import { z } from 'zod';
 
 export const VEHICLE_TYPES = ['car', 'suv', 'bike', 'scooter', 'other'] as const;
 
-export const ALERT_REASON_CODES = [
+export const SCANNER_ALERT_REASON_CODES = [
   'blocking_exit',
   'lights_on',
   'window_open',
@@ -10,6 +10,8 @@ export const ALERT_REASON_CODES = [
   'emergency',
   'other',
 ] as const;
+
+export const ALERT_REASON_CODES = [...SCANNER_ALERT_REASON_CODES, 'voice_call'] as const;
 
 export const SUPPORT_CATEGORIES = [
   'bug',
@@ -103,6 +105,8 @@ export const updatePreferencesSchema = z.object({
   notifyEmail: z.boolean().optional(),
   notifyPush: z.boolean().optional(),
   notifyInApp: z.boolean().optional(),
+  allowVoiceCalls: z.boolean().optional(),
+  autoRecordCalls: z.boolean().optional(),
 });
 
 export const pushSubscriptionSchema = z.object({
@@ -160,7 +164,7 @@ export const saveParkingSpotSchema = z.object({
 });
 
 export const createScanAlertSchema = z.object({
-  reasonCode: z.enum(ALERT_REASON_CODES),
+  reasonCode: z.enum(SCANNER_ALERT_REASON_CODES),
   message: z
     .string()
     .trim()

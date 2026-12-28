@@ -3,6 +3,7 @@ import type { Request, Response } from 'express';
 import { Router } from 'express';
 import type { AppConfig } from '../config.js';
 import {
+  CALL_RECORDING_TTL_MS,
   cleanupExpiredVerificationData,
   toOwnerAlertItem,
   toOwnerAlertReplyPreview,
@@ -10,11 +11,21 @@ import {
   type Database,
   type VehicleRow,
 } from '../db.js';
+import type { CallRecordingUploadResponse, IncomingCallResponse } from '../../../shared/types.js';
 import {
   createAuthMiddleware,
   extractSessionToken,
   type AuthenticatedRequest,
 } from '../middleware/auth.js';
+import { handleCallRecordingUpload } from '../middleware/upload.js';
+import { buildIceServers, type CallSignaling } from '../services/callSignaling.js';
+import {
+  MAX_CALL_DURATION_SEC,
+  buildRecordingDataUrl,
+  isAllowedAudioMime,
+  normalizeAudioMime,
+  parseAudioDataUrl,
+} from '../utils/audio.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { verifySessionToken } from '../utils/crypto.js';
 import { parseImageDataUrl } from '../utils/image.js';
@@ -31,7 +42,8 @@ function safeStringEqual(a: string, b: string): boolean {
 export function createAlertsRouter(
   db: Database,
   config: AppConfig,
-  replyLimiter: SlidingWindowRateLimiter
+  replyLimiter: SlidingWindowRateLimiter,
+  signaling: CallSignaling
 ): Router {
   const router = Router();
   const requireAuth = createAuthMiddleware(db, config);
@@ -113,6 +125,268 @@ export function createAlertsRouter(
           })
         ),
       });
+    })
+  );
+
+  router.get(
+    '/incoming-call',
+    requireAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const response: IncomingCallResponse = {
+        call: signaling.getIncomingCallForOwner(
+          req.authUser!.id,
+          buildIceServers(config)
+        ),
+      };
+      res.status(200).json(response);
+    }
+  );
+
+  router.post(
+    '/:alertId/call-recording',
+    requireAuth,
+    handleCallRecordingUpload,
+    asyncHandler<AuthenticatedRequest>(async (req, res) => {
+      const alertId = String(req.params.alertId);
+      const row = await db.get<AlertRow & { user_id: string }>(
+        `SELECT a.*, v.user_id
+         FROM alerts a
+         JOIN vehicles v ON v.id = a.vehicle_id
+         WHERE a.id = ?`,
+        alertId
+      );
+
+      if (!row) {
+        res.status(404).json({
+          error: { code: 'NOT_FOUND', message: 'Alert not found' },
+        });
+        return;
+      }
+
+      if (row.user_id !== req.authUser!.id) {
+        res.status(403).json({
+          error: { code: 'FORBIDDEN', message: 'You do not own this vehicle alert' },
+        });
+        return;
+      }
+
+      const file = req.file;
+      if (!file || !file.buffer || file.buffer.length === 0) {
+        res.status(400).json({
+          error: {
+            code: 'VALIDATION_ERROR',
+            message: 'A recording file is required in the "recording" field',
+          },
+        });
+        return;
+      }
+
+      if (!isAllowedAudioMime(file.mimetype)) {
+        res.status(400).json({
+          error: {
+            code: 'INVALID_AUDIO_TYPE',
+            message: 'Unsupported audio format. Use webm, mp4, ogg, or mpeg.',
+          },
+        });
+        return;
+      }
+      const mimeType = normalizeAudioMime(file.mimetype)!;
+
+      const body = (
+        req.body && typeof req.body === 'object' ? req.body : {}
+      ) as Record<string, unknown>;
+      let durationSec: number | null =
+        row.call_duration_sec === null || row.call_duration_sec === undefined
+          ? null
+          : Number(row.call_duration_sec);
+      const rawDuration = body.durationSec;
+      if (rawDuration !== undefined && rawDuration !== null && rawDuration !== '') {
+        const parsedDuration =
+          typeof rawDuration === 'number' ? rawDuration : Number(String(rawDuration).trim());
+        if (
+          !Number.isFinite(parsedDuration) ||
+          parsedDuration < 0 ||
+          parsedDuration > MAX_CALL_DURATION_SEC
+        ) {
+          res.status(400).json({
+            error: {
+              code: 'VALIDATION_ERROR',
+              message: `durationSec must be a number between 0 and ${MAX_CALL_DURATION_SEC}`,
+            },
+          });
+          return;
+        }
+        durationSec = Math.round(parsedDuration);
+      }
+
+      const dataUrl = buildRecordingDataUrl(mimeType, file.buffer);
+      const expiresAt = new Date(Date.now() + CALL_RECORDING_TTL_MS).toISOString();
+
+      await db.run(
+        `UPDATE alerts
+         SET call_recording_data_url = ?,
+             call_recording_mime = ?,
+             call_duration_sec = ?,
+             recording_expires_at = ?
+         WHERE id = ?`,
+        dataUrl,
+        mimeType,
+        durationSec,
+        expiresAt,
+        row.id
+      );
+
+      const response: CallRecordingUploadResponse = {
+        ok: true,
+        hasRecording: true,
+        recordingExpiresAt: expiresAt,
+        callDurationSec: durationSec,
+      };
+      res.status(200).json(response);
+    })
+  );
+
+  router.get(
+    '/:alertId/call-recording',
+    requireAuth,
+    asyncHandler<AuthenticatedRequest>(async (req, res) => {
+      const alertId = String(req.params.alertId);
+      const row = await db.get<AlertRow & { user_id: string }>(
+        `SELECT a.*, v.user_id
+         FROM alerts a
+         JOIN vehicles v ON v.id = a.vehicle_id
+         WHERE a.id = ?`,
+        alertId
+      );
+
+      if (!row) {
+        res.status(404).json({
+          error: { code: 'NOT_FOUND', message: 'Alert not found' },
+        });
+        return;
+      }
+
+      if (row.user_id !== req.authUser!.id) {
+        res.status(403).json({
+          error: { code: 'FORBIDDEN', message: 'You do not own this vehicle alert' },
+        });
+        return;
+      }
+
+      const expiresMs = row.recording_expires_at
+        ? Date.parse(row.recording_expires_at)
+        : Number.NaN;
+      const expired = !Number.isFinite(expiresMs) || expiresMs <= Date.now();
+      const parsed = expired ? null : parseAudioDataUrl(row.call_recording_data_url);
+
+      if (!parsed) {
+        if (row.call_recording_data_url || row.call_recording_mime || row.recording_expires_at) {
+          await db.run(
+            `UPDATE alerts
+             SET call_recording_data_url = NULL,
+                 call_recording_mime = NULL,
+                 recording_expires_at = NULL
+             WHERE id = ?`,
+            row.id
+          );
+        }
+        res.status(404).json({
+          error: { code: 'NOT_FOUND', message: 'Call recording not found or expired' },
+        });
+        return;
+      }
+
+      const buffer = parsed.buffer;
+      const total = buffer.length;
+      res.setHeader('Content-Type', parsed.mimeType);
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+
+      const rangeHeader = req.headers.range;
+      if (typeof rangeHeader === 'string' && rangeHeader.trim() !== '') {
+        const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+        let start = Number.NaN;
+        let end = Number.NaN;
+        if (match) {
+          const rawStart = match[1] ?? '';
+          const rawEnd = match[2] ?? '';
+          if (rawStart === '' && rawEnd !== '') {
+            const suffixLength = Number(rawEnd);
+            if (Number.isFinite(suffixLength) && suffixLength > 0) {
+              start = Math.max(0, total - suffixLength);
+              end = total - 1;
+            }
+          } else if (rawStart !== '') {
+            start = Number(rawStart);
+            end = rawEnd === '' ? total - 1 : Number(rawEnd);
+          }
+        }
+
+        if (
+          !Number.isFinite(start) ||
+          !Number.isFinite(end) ||
+          start < 0 ||
+          start >= total ||
+          end < start
+        ) {
+          res.setHeader('Content-Range', `bytes */${total}`);
+          res.status(416).json({
+            error: { code: 'RANGE_NOT_SATISFIABLE', message: 'Invalid byte range' },
+          });
+          return;
+        }
+
+        if (end >= total) end = total - 1;
+        const chunk = buffer.subarray(start, end + 1);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+        res.setHeader('Content-Length', String(chunk.length));
+        res.status(206).send(chunk);
+        return;
+      }
+
+      res.setHeader('Content-Length', String(total));
+      res.status(200).send(buffer);
+    })
+  );
+
+  router.delete(
+    '/:alertId/call-recording',
+    requireAuth,
+    asyncHandler<AuthenticatedRequest>(async (req, res) => {
+      const alertId = String(req.params.alertId);
+      const row = await db.get<AlertRow & { user_id: string }>(
+        `SELECT a.*, v.user_id
+         FROM alerts a
+         JOIN vehicles v ON v.id = a.vehicle_id
+         WHERE a.id = ?`,
+        alertId
+      );
+
+      if (!row) {
+        res.status(404).json({
+          error: { code: 'NOT_FOUND', message: 'Alert not found' },
+        });
+        return;
+      }
+
+      if (row.user_id !== req.authUser!.id) {
+        res.status(403).json({
+          error: { code: 'FORBIDDEN', message: 'You do not own this vehicle alert' },
+        });
+        return;
+      }
+
+      await db.run(
+        `UPDATE alerts
+         SET call_recording_data_url = NULL,
+             call_recording_mime = NULL,
+             recording_expires_at = NULL
+         WHERE id = ?`,
+        row.id
+      );
+
+      res.status(200).json({ ok: true, hasRecording: false, recordingExpiresAt: null });
     })
   );
 

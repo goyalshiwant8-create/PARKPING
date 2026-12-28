@@ -29,6 +29,9 @@ export interface AppConfig {
   vapidSubject: string;
   scanAlertLimitPerWindow: number;
   scanAlertWindowMs: number;
+  turnUrl: string | null;
+  turnUsername: string | null;
+  turnCredential: string | null;
 }
 
 /** Parses Express' `trust proxy` setting from an env value. Defaults to 1 reverse proxy hop. */
@@ -104,6 +107,9 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     vapidSubject: process.env.VAPID_SUBJECT?.trim() || 'mailto:alerts@parkping.local',
     scanAlertLimitPerWindow: 3,
     scanAlertWindowMs: 10 * 60 * 1000,
+    turnUrl: process.env.TURN_URL?.trim() || null,
+    turnUsername: process.env.TURN_USERNAME?.trim() || null,
+    turnCredential: process.env.TURN_CREDENTIAL?.trim() || null,
     ...overrides,
   };
 }

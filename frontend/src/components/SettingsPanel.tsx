@@ -12,6 +12,7 @@ import {
   LogOut,
   Mail,
   MessageCircle,
+  PhoneCall,
   RotateCw,
   Send,
   Share,
@@ -194,6 +195,8 @@ export function SettingsPanel() {
   const [notifyEmail, setNotifyEmail] = useState(false);
   const [notifyPush, setNotifyPush] = useState(true);
   const [notifyInApp, setNotifyInApp] = useState(true);
+  const [allowVoiceCalls, setAllowVoiceCalls] = useState(true);
+  const [autoRecordCalls, setAutoRecordCalls] = useState(true);
 
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -300,6 +303,8 @@ export function SettingsPanel() {
     setNotifyEmail(user.notifyEmail);
     setNotifyPush(user.notifyPush);
     setNotifyInApp(user.notifyInApp);
+    setAllowVoiceCalls(user.allowVoiceCalls);
+    setAutoRecordCalls(user.autoRecordCalls);
   }, [user]);
 
   const handleSave = async () => {
@@ -326,6 +331,8 @@ export function SettingsPanel() {
       notifyEmail,
       notifyPush,
       notifyInApp,
+      allowVoiceCalls,
+      autoRecordCalls,
     };
     if (trimmedEmail) payload.email = trimmedEmail;
     else if (user?.email) payload.email = null;
@@ -743,6 +750,26 @@ export function SettingsPanel() {
                   ) : null}
                 </>
               }
+            />
+          </div>
+
+          <div className="mt-3 space-y-3 rounded-2xl border border-pine/15 bg-mint-50/60 p-3 sm:mt-5 sm:space-y-4 sm:p-4">
+            <p className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-[0.16em] text-pine">
+              <PhoneCall className="h-3.5 w-3.5" aria-hidden="true" />
+              Private voice calls
+            </p>
+            <Toggle
+              checked={allowVoiceCalls}
+              onChange={setAllowVoiceCalls}
+              label="Allow Free Private Voice Calls"
+              description="Scanners can ring you privately inside ParkPing. Zero phone numbers are shared, and each call is limited to 2 minutes."
+            />
+            <div className="h-px bg-ink/[0.07]" />
+            <Toggle
+              checked={autoRecordCalls}
+              onChange={setAutoRecordCalls}
+              label="Auto-Record Calls for Safety (7-day auto-delete)"
+              description="When both sides connect, ParkPing mixes both voices into a private recording. Both screens show a red REC indicator, and recordings auto-delete after 7 days."
             />
           </div>
 

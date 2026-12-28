@@ -214,3 +214,23 @@ export function buildAlertPushPayload(input: AlertPushPayloadInput): PushPayload
     tag: `parkping-alert-${input.alertId}`,
   };
 }
+
+export interface CallPushPayloadInput {
+  roomId: string;
+  ownerToken: string;
+  alertId: string;
+  vehicleLabel: string;
+}
+
+export function buildCallPushPayload(input: CallPushPayloadInput): PushPayload {
+  return {
+    title: '📞 Incoming ParkPing Call',
+    body: `${input.vehicleLabel} — Tap to Answer or Decline`,
+    url: `/dashboard?tab=alerts&incomingCall=${encodeURIComponent(
+      input.roomId
+    )}&callToken=${encodeURIComponent(input.ownerToken)}&alertId=${encodeURIComponent(
+      input.alertId
+    )}`,
+    tag: `parkping-call-${input.alertId}`,
+  };
+}

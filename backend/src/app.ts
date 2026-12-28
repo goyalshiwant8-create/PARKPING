@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import type { Server as HttpServer } from 'node:http';
 import path from 'node:path';
 import cookieParser from 'cookie-parser';
 import cors from 'cors';
@@ -21,6 +22,10 @@ import { createVehiclesRouter } from './routes/vehicles.js';
 import { asyncHandler } from './utils/asyncHandler.js';
 import { parseImageDataUrl } from './utils/image.js';
 import {
+  CallSignaling,
+  type CallSignalingTiming,
+} from './services/callSignaling.js';
+import {
   defaultNotificationDispatcher,
   type NotificationDispatcher,
 } from './services/notifications.js';
@@ -30,12 +35,15 @@ export interface AppInstance {
   app: Express;
   db: Database;
   config: AppConfig;
+  callSignaling: CallSignaling;
+  attachServer: (server: HttpServer) => void;
   close: () => Promise<void>;
 }
 
 export interface CreateAppOptions {
   configOverrides?: Partial<AppConfig>;
   notificationDispatcher?: NotificationDispatcher;
+  callTiming?: CallSignalingTiming;
 }
 
 export function createApp(options: CreateAppOptions = {}): AppInstance {
@@ -45,6 +53,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     dbPath: config.dbPath,
   });
   const dispatcher = options.notificationDispatcher ?? defaultNotificationDispatcher;
+  const callSignaling = new CallSignaling(db, config, options.callTiming);
 
   // Purge expired live-camera proofs and scanner mutes on startup and hourly.
   const runVerificationCleanup = (): void => {
@@ -72,6 +81,17 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   const supportLimiter = new SlidingWindowRateLimiter(5, 60 * 60 * 1000);
 
   const app = express();
+  const attachServer = (server: HttpServer): void => {
+    callSignaling.attach(server);
+  };
+  // Auto-attach the /ws/call signaling server whenever the Express app is
+  // started via its built-in listen() helper (server.ts, tests, etc.).
+  const originalListen = app.listen.bind(app) as (...args: unknown[]) => HttpServer;
+  app.listen = ((...args: unknown[]) => {
+    const server = originalListen(...args);
+    attachServer(server);
+    return server;
+  }) as typeof app.listen;
 
   // Required behind reverse proxies (Render/Railway/Vercel/Nginx) so req.ip is
   // the real client address and per-IP rate limits work as intended.
@@ -155,9 +175,16 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   app.use('/api/vehicles', createVehiclesRouter(db, config));
   app.use(
     '/api/scan',
-    createScanRouter(db, config, scanLimiter, globalIpLimiter, dispatcher)
+    createScanRouter(
+      db,
+      config,
+      scanLimiter,
+      globalIpLimiter,
+      dispatcher,
+      callSignaling
+    )
   );
-  app.use('/api/alerts', createAlertsRouter(db, config, replyLimiter));
+  app.use('/api/alerts', createAlertsRouter(db, config, replyLimiter, callSignaling));
   app.use('/api/support', createSupportRouter(db, config, supportLimiter));
 
   app.use('/api', (_req: Request, res: Response) => {
@@ -239,8 +266,11 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     app,
     db,
     config,
+    callSignaling,
+    attachServer,
     close: async () => {
       clearInterval(verificationCleanupTimer);
+      callSignaling.close();
       authLimiter.dispose();
       scanLimiter.dispose();
       globalIpLimiter.dispose();

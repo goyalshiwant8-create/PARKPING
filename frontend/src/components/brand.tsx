@@ -10,6 +10,7 @@ import {
   Lock,
   Menu,
   MessageSquare,
+  PhoneCall,
   Truck,
   Wind,
   X,
@@ -218,6 +219,7 @@ const REASON_ICONS: Record<AlertReasonCode, LucideIcon> = {
   lights_on: Lightbulb,
   window_open: Wind,
   other: MessageSquare,
+  voice_call: PhoneCall,
 };
 
 export function reasonIcon(code: AlertReasonCode): LucideIcon {

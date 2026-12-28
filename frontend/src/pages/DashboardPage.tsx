@@ -16,7 +16,7 @@ import {
   X,
   type LucideIcon,
 } from 'lucide-react';
-import type { OwnerVehicle } from '../lib/types';
+import type { CallIceServer, OwnerVehicle } from '../lib/types';
 import { api, errorMessage, isApiError } from '../lib/api';
 import { firstName, initials } from '../lib/format';
 import { usePageTitle } from '../lib/usePageTitle';
@@ -29,6 +29,7 @@ import { VehicleCard } from '../components/VehicleCard';
 import { VehicleFormModal } from '../components/VehicleFormModal';
 import { CardStudio } from '../components/CardStudio';
 import { AlertsPanel } from '../components/AlertsPanel';
+import { CallModal } from '../components/CallModal';
 import { SettingsPanel } from '../components/SettingsPanel';
 import { SupportReportCard } from '../components/SupportReportCard';
 import { useInstallPrompt } from '../hooks/useInstallPrompt';
@@ -54,6 +55,14 @@ interface ConfirmAction {
   vehicle: OwnerVehicle;
 }
 
+interface ActiveOwnerCall {
+  roomId: string;
+  token: string;
+  alertId: string;
+  vehicleLabel: string;
+  iceServers?: CallIceServer[];
+}
+
 export default function DashboardPage() {
   usePageTitle('Dashboard · ParkPing');
 
@@ -70,6 +79,9 @@ export default function DashboardPage() {
       : 'vehicles';
   const studioId = searchParams.get('studio');
   const showWelcome = searchParams.get('welcome') === '1';
+  const deepLinkRoomId = searchParams.get('incomingCall');
+  const deepLinkCallToken = searchParams.get('callToken');
+  const deepLinkAlertId = searchParams.get('alertId');
 
   const [vehicles, setVehicles] = useState<OwnerVehicle[]>([]);
   const [loading, setLoading] = useState(true);
@@ -86,6 +98,7 @@ export default function DashboardPage() {
 
   const [confirmAction, setConfirmAction] = useState<ConfirmAction | null>(null);
   const [confirmLoading, setConfirmLoading] = useState(false);
+  const [incomingCall, setIncomingCall] = useState<ActiveOwnerCall | null>(null);
 
   const upsertVehicle = useCallback((saved: OwnerVehicle) => {
     setVehicles((current) => {
@@ -145,6 +158,111 @@ export default function DashboardPage() {
       setStudioOpen(true);
     }
   }, [studioId, vehicles]);
+
+  // Deep-link support: incoming call push notifications carry roomId + token.
+  useEffect(() => {
+    if (!deepLinkRoomId || !deepLinkCallToken) return;
+    setIncomingCall((current) => {
+      if (current?.roomId === deepLinkRoomId) return current;
+      return {
+        roomId: deepLinkRoomId,
+        token: deepLinkCallToken,
+        alertId: deepLinkAlertId ?? '',
+        vehicleLabel: '',
+      };
+    });
+  }, [deepLinkRoomId, deepLinkCallToken, deepLinkAlertId]);
+
+  // Open Dashboard tabs detect ringing rooms by lightweight polling.
+  useEffect(() => {
+    if (!user?.id || incomingCall) return;
+    let cancelled = false;
+    const check = async () => {
+      if (document.hidden) return;
+      try {
+        const response = await api.getIncomingCall();
+        if (cancelled || !response.call) return;
+        const call = response.call;
+        setIncomingCall((current) => {
+          if (current) return current;
+          return {
+            roomId: call.roomId,
+            token: call.ownerToken,
+            alertId: call.alertId,
+            vehicleLabel: call.vehicleLabel,
+            iceServers: call.iceServers,
+          };
+        });
+      } catch {
+        /* Polling failures never interrupt the dashboard. */
+      }
+    };
+    void check();
+    const interval = window.setInterval(() => void check(), 4000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+    };
+  }, [user?.id, incomingCall]);
+
+  // Enrich deep-link calls with the vehicle label (and refreshed ICE servers).
+  useEffect(() => {
+    if (!incomingCall || incomingCall.vehicleLabel) return;
+    let cancelled = false;
+    const roomId = incomingCall.roomId;
+    const alertId = incomingCall.alertId;
+
+    const enrich = async () => {
+      if (alertId) {
+        try {
+          const response = await api.getAlerts();
+          if (cancelled) return;
+          const found = response.alerts.find((alert) => alert.id === alertId);
+          if (found) {
+            setIncomingCall((current) =>
+              current && current.roomId === roomId && !current.vehicleLabel
+                ? { ...current, vehicleLabel: found.vehicleLabel }
+                : current,
+            );
+          }
+        } catch {
+          /* Enrichment is best-effort; the call still works with the fallback label. */
+        }
+      }
+      try {
+        const response = await api.getIncomingCall();
+        if (cancelled || !response.call || response.call.roomId !== roomId) return;
+        const call = response.call;
+        setIncomingCall((current) =>
+          current && current.roomId === roomId
+            ? {
+                ...current,
+                alertId: call.alertId,
+                vehicleLabel: call.vehicleLabel,
+                iceServers: call.iceServers,
+              }
+            : current,
+        );
+      } catch {
+        /* Ignore; a missing room means the call already ended. */
+      }
+    };
+
+    void enrich();
+    return () => {
+      cancelled = true;
+    };
+  }, [incomingCall]);
+
+  const closeIncomingCall = () => {
+    setIncomingCall(null);
+    const next = new URLSearchParams(searchParams);
+    next.delete('incomingCall');
+    next.delete('callToken');
+    next.delete('alertId');
+    if (!next.get('tab')) next.set('tab', 'alerts');
+    setSearchParams(next, { replace: true });
+  };
 
   // Keep the open studio card in sync after pause / regenerate / photo updates.
   useEffect(() => {
@@ -755,6 +873,17 @@ export default function DashboardPage() {
         confirmLabel={confirmAction?.kind === 'regenerate' ? 'Generate new QR' : 'Delete vehicle'}
         loading={confirmLoading}
         tone="danger"
+      />
+
+      <CallModal
+        open={Boolean(incomingCall)}
+        role="owner"
+        roomId={incomingCall?.roomId ?? ''}
+        token={incomingCall?.token ?? ''}
+        alertId={incomingCall?.alertId ?? ''}
+        vehicleLabel={incomingCall?.vehicleLabel ?? ''}
+        iceServers={incomingCall?.iceServers}
+        onClose={closeIncomingCall}
       />
     </div>
   );

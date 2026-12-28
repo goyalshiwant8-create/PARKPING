@@ -1,5 +1,6 @@
 import type { NextFunction, Request, Response } from 'express';
 import multer from 'multer';
+import { MAX_CALL_RECORDING_BYTES } from '../utils/audio.js';
 import { MAX_PHOTO_BYTES, MAX_PROOF_BYTES } from '../utils/image.js';
 
 const upload = multer({
@@ -105,6 +106,61 @@ export function handleScanProofUpload(
       error: {
         code: 'UPLOAD_ERROR',
         message: 'Could not read the attached proof photo',
+      },
+    });
+  });
+}
+
+const callRecordingUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: MAX_CALL_RECORDING_BYTES,
+    files: 1,
+  },
+});
+
+/**
+ * Parses `multipart/form-data` call recordings under the `recording` field.
+ */
+export function handleCallRecordingUpload(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): void {
+  const contentType = req.headers['content-type'] ?? '';
+  if (!contentType.includes('multipart/form-data')) {
+    next();
+    return;
+  }
+
+  callRecordingUpload.single('recording')(req, res, (err: unknown) => {
+    if (!err) {
+      next();
+      return;
+    }
+    if (err instanceof multer.MulterError) {
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        res.status(413).json({
+          error: {
+            code: 'FILE_TOO_LARGE',
+            message: 'Call recording exceeds maximum allowed size of 2 MB',
+          },
+        });
+        return;
+      }
+      res.status(400).json({
+        error: {
+          code: 'UPLOAD_ERROR',
+          message: 'Could not read the uploaded call recording',
+        },
+      });
+      return;
+    }
+
+    res.status(400).json({
+      error: {
+        code: 'UPLOAD_ERROR',
+        message: 'Could not read the uploaded call recording',
       },
     });
   });

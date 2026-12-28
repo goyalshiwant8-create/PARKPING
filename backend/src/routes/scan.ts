@@ -12,10 +12,17 @@ import {
   type UserRow,
   type VehicleRow,
 } from '../db.js';
-import type { AlertVerificationType, NotificationChannel } from '../../../shared/types.js';
+import type {
+  AlertVerificationType,
+  CreateCallResponse,
+  NotificationChannel,
+} from '../../../shared/types.js';
 import { handleScanProofUpload } from '../middleware/upload.js';
+import type { CallSignaling } from '../services/callSignaling.js';
+import { buildIceServers } from '../services/callSignaling.js';
 import type { NotificationDispatcher } from '../services/notifications.js';
-import { isPushConfigured } from '../services/push.js';
+import { buildCallPushPayload, isPushConfigured, sendPushToUser } from '../services/push.js';
+import { sendTelegramMessage } from '../services/telegram.js';
 import { asyncHandler } from '../utils/asyncHandler.js';
 import { generateOpaqueToken } from '../utils/crypto.js';
 import {
@@ -107,7 +114,8 @@ export function createScanRouter(
   config: AppConfig,
   scanLimiter: SlidingWindowRateLimiter,
   globalIpLimiter: SlidingWindowRateLimiter,
-  dispatcher: NotificationDispatcher
+  dispatcher: NotificationDispatcher,
+  signaling: CallSignaling
 ): Router {
   const router = Router();
 
@@ -115,8 +123,10 @@ export function createScanRouter(
     '/:token',
     asyncHandler(async (req: Request, res: Response) => {
       const token = String(req.params.token);
-      const row = await db.get<VehicleRow & { owner_name: string }>(
-        `SELECT v.*, u.name AS owner_name
+      const row = await db.get<
+        VehicleRow & { owner_name: string; owner_allow_voice_calls: number }
+      >(
+        `SELECT v.*, u.name AS owner_name, u.allow_voice_calls AS owner_allow_voice_calls
          FROM vehicles v
          JOIN users u ON u.id = v.user_id
          WHERE v.qr_token = ?`,
@@ -133,7 +143,193 @@ export function createScanRouter(
         return;
       }
 
-      res.status(200).json(toPublicScanVehicle(row, row.owner_name));
+      res
+        .status(200)
+        .json(
+          toPublicScanVehicle(row, row.owner_name, row.owner_allow_voice_calls === 1)
+        );
+    })
+  );
+
+  router.post(
+    '/:token/call',
+    asyncHandler(async (req: Request, res: Response) => {
+      const token = String(req.params.token);
+      const vehicle = await db.get<VehicleRow>(
+        'SELECT * FROM vehicles WHERE qr_token = ?',
+        token
+      );
+
+      if (!vehicle) {
+        res.status(404).json({
+          error: {
+            code: 'QR_NOT_FOUND',
+            message: 'This parking QR code is invalid or has been replaced.',
+          },
+        });
+        return;
+      }
+
+      if (vehicle.is_active !== 1) {
+        res.status(409).json({
+          error: {
+            code: 'QR_PAUSED',
+            message:
+              vehicle.paused_message ||
+              'The vehicle owner has temporarily paused alerts for this QR code.',
+          },
+        });
+        return;
+      }
+
+      const owner = await db.get<UserRow>(
+        'SELECT * FROM users WHERE id = ?',
+        vehicle.user_id
+      );
+      if (!owner) {
+        res.status(404).json({
+          error: { code: 'QR_NOT_FOUND', message: 'Vehicle owner account not found' },
+        });
+        return;
+      }
+
+      if (owner.allow_voice_calls !== 1) {
+        res.status(403).json({
+          error: {
+            code: 'VOICE_CALLS_DISABLED',
+            message: 'The vehicle owner has disabled free private voice calls.',
+          },
+        });
+        return;
+      }
+
+      const clientIp = req.ip || 'unknown';
+      const userAgent = req.get('user-agent') ?? '';
+      const scannerHash = computeScannerHash(
+        config.sessionSecret,
+        clientIp,
+        userAgent,
+        vehicle.id
+      );
+      const nowDate = new Date();
+      const now = nowDate.toISOString();
+      const iceServers = buildIceServers(config);
+
+      // 1. Muted scanner: return a realistic dummy ringing payload without creating
+      // a room, inserting an alert, or notifying the owner.
+      const muted = await db.get<{ id: string }>(
+        `SELECT id FROM blocked_scanners
+         WHERE vehicle_id = ? AND scanner_hash = ? AND expires_at > ?`,
+        vehicle.id,
+        scannerHash,
+        now
+      );
+      if (muted) {
+        const dummy: CreateCallResponse = {
+          roomId: crypto.randomUUID(),
+          scannerToken: generateOpaqueToken(24),
+          alertId: crypto.randomUUID(),
+          iceServers,
+        };
+        res.status(201).json(dummy);
+        return;
+      }
+
+      // 2. Per-(vehicle, scanner) call cooldown: max 1 call request per 3 minutes.
+      const recentCall = await db.get<{ created_at: string }>(
+        `SELECT created_at FROM alerts
+         WHERE vehicle_id = ? AND scanner_hash = ? AND reason_code = 'voice_call'
+         ORDER BY created_at DESC LIMIT 1`,
+        vehicle.id,
+        scannerHash
+      );
+      if (recentCall) {
+        const lastMs = Date.parse(recentCall.created_at);
+        if (Number.isFinite(lastMs)) {
+          const remainingMs = lastMs + SCANNER_ALERT_COOLDOWN_MS - nowDate.getTime();
+          if (remainingMs > 0) {
+            const retryAfterSeconds = Math.max(1, Math.ceil(remainingMs / 1000));
+            res.setHeader('Retry-After', String(retryAfterSeconds));
+            res.status(429).json({
+              error: {
+                code: 'RATE_LIMITED',
+                message: `You already called this vehicle recently. Please wait ${retryAfterSeconds} seconds before trying again.`,
+                details: { retryAfterSeconds },
+              },
+            });
+            return;
+          }
+        }
+      }
+
+      const alertId = crypto.randomUUID();
+      const scannerViewToken = generateOpaqueToken(16);
+      const ownerReplyToken = generateOpaqueToken(18);
+      const initialChannels = initialDeliveryChannels(owner, config);
+
+      await db.run(
+        `INSERT INTO alerts (
+          id, vehicle_id, reason_code, message, scanner_hint, status,
+          quick_reply_code, owner_reply_text, scanner_view_token, owner_reply_token,
+          delivery_channels_json, verification_type, distance_meters, proof_data_url,
+          proof_expires_at, scanner_hash, call_status, call_duration_sec,
+          call_recording_data_url, call_recording_mime, recording_expires_at,
+          created_at, replied_at
+        ) VALUES (?, ?, 'voice_call', NULL, NULL, 'sent', NULL, NULL, ?, ?, ?, NULL, NULL, NULL, NULL, ?, 'ringing', NULL, NULL, NULL, NULL, ?, NULL)`,
+        alertId,
+        vehicle.id,
+        scannerViewToken,
+        ownerReplyToken,
+        JSON.stringify(initialChannels),
+        scannerHash,
+        now
+      );
+
+      const room = signaling.createRoom({
+        roomId: crypto.randomUUID(),
+        alertId,
+        vehicleId: vehicle.id,
+        ownerId: owner.id,
+        vehicleLabel: vehicle.vehicle_label,
+      });
+
+      const pushPayload = buildCallPushPayload({
+        roomId: room.roomId,
+        ownerToken: room.ownerToken,
+        alertId,
+        vehicleLabel: vehicle.vehicle_label,
+      });
+      const deepLinkUrl = `${config.frontendOrigin.replace(/\/$/, '')}${pushPayload.url}`;
+
+      // Dispatch call notifications asynchronously so the scanner starts ringing
+      // immediately without waiting on push/Telegram network calls.
+      void Promise.allSettled([
+        isPushConfigured(config) && owner.notify_push === 1
+          ? sendPushToUser(db, config, owner.id, pushPayload)
+          : Promise.resolve(null),
+        config.telegramBotToken && owner.notify_telegram === 1 && owner.telegram_chat_id
+          ? sendTelegramMessage(
+              config,
+              owner.telegram_chat_id,
+              [
+                `📞 ${pushPayload.title}`,
+                pushPayload.body,
+                '',
+                `Answer or decline: ${deepLinkUrl}`,
+              ].join('\n')
+            )
+          : Promise.resolve(null),
+      ]).catch((err) => {
+        console.error('[ParkPing] Call notification dispatch failed:', err);
+      });
+
+      const response: CreateCallResponse = {
+        roomId: room.roomId,
+        scannerToken: room.scannerToken,
+        alertId,
+        iceServers,
+      };
+      res.status(201).json(response);
     })
   );
 

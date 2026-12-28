@@ -6,6 +6,7 @@ import type {
   AlertReasonCode,
   AlertStatus,
   AlertVerificationType,
+  CallStatus,
   NotificationChannel,
   OwnerAlertItem,
   OwnerAlertReplyPreview,
@@ -36,6 +37,8 @@ export interface UserRow {
   notify_email: number;
   notify_push: number;
   notify_in_app: number;
+  allow_voice_calls: number;
+  auto_record_calls: number;
   created_at: string;
 }
 
@@ -110,6 +113,11 @@ export interface AlertRow {
   proof_data_url: string | null;
   proof_expires_at: string | null;
   scanner_hash: string | null;
+  call_status: CallStatus | null;
+  call_duration_sec: number | null;
+  call_recording_data_url: string | null;
+  call_recording_mime: string | null;
+  recording_expires_at: string | null;
   created_at: string;
   replied_at: string | null;
 }
@@ -162,6 +170,8 @@ const SCHEMA_SQL = `
     notify_email INTEGER NOT NULL DEFAULT 1,
     notify_push INTEGER NOT NULL DEFAULT 1,
     notify_in_app INTEGER NOT NULL DEFAULT 1,
+    allow_voice_calls INTEGER NOT NULL DEFAULT 1,
+    auto_record_calls INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL
   );
 
@@ -207,6 +217,11 @@ const SCHEMA_SQL = `
     proof_data_url TEXT,
     proof_expires_at TEXT,
     scanner_hash TEXT,
+    call_status TEXT,
+    call_duration_sec INTEGER,
+    call_recording_data_url TEXT,
+    call_recording_mime TEXT,
+    recording_expires_at TEXT,
     created_at TEXT NOT NULL,
     replied_at TEXT
   );
@@ -413,6 +428,21 @@ class PostgresDatabase implements Database {
         'ALTER TABLE users ADD COLUMN IF NOT EXISTS notify_push INTEGER NOT NULL DEFAULT 1'
       );
     }
+    const userVoiceColumns: Array<[string, string]> = [
+      [
+        'allow_voice_calls',
+        'ALTER TABLE users ADD COLUMN IF NOT EXISTS allow_voice_calls INTEGER NOT NULL DEFAULT 1',
+      ],
+      [
+        'auto_record_calls',
+        'ALTER TABLE users ADD COLUMN IF NOT EXISTS auto_record_calls INTEGER NOT NULL DEFAULT 1',
+      ],
+    ];
+    for (const [column, ddl] of userVoiceColumns) {
+      if (!userCols.rows.some((c) => c.column_name === column)) {
+        await this.pool.query(ddl);
+      }
+    }
 
     const vehicleCols = await this.pool.query<{ column_name: string }>(
       `SELECT column_name FROM information_schema.columns
@@ -443,6 +473,23 @@ class PostgresDatabase implements Database {
       ['proof_data_url', 'ALTER TABLE alerts ADD COLUMN IF NOT EXISTS proof_data_url TEXT'],
       ['proof_expires_at', 'ALTER TABLE alerts ADD COLUMN IF NOT EXISTS proof_expires_at TEXT'],
       ['scanner_hash', 'ALTER TABLE alerts ADD COLUMN IF NOT EXISTS scanner_hash TEXT'],
+      ['call_status', 'ALTER TABLE alerts ADD COLUMN IF NOT EXISTS call_status TEXT'],
+      [
+        'call_duration_sec',
+        'ALTER TABLE alerts ADD COLUMN IF NOT EXISTS call_duration_sec INTEGER',
+      ],
+      [
+        'call_recording_data_url',
+        'ALTER TABLE alerts ADD COLUMN IF NOT EXISTS call_recording_data_url TEXT',
+      ],
+      [
+        'call_recording_mime',
+        'ALTER TABLE alerts ADD COLUMN IF NOT EXISTS call_recording_mime TEXT',
+      ],
+      [
+        'recording_expires_at',
+        'ALTER TABLE alerts ADD COLUMN IF NOT EXISTS recording_expires_at TEXT',
+      ],
     ];
     for (const [column, ddl] of alertVerificationColumns) {
       if (!alertCols.rows.some((c) => c.column_name === column)) {
@@ -579,6 +626,15 @@ function createSqliteDatabase(dbPath: string): Database {
   if (!userCols.some((c) => c.name === 'notify_push')) {
     sqlite.exec('ALTER TABLE users ADD COLUMN notify_push INTEGER NOT NULL DEFAULT 1;');
   }
+  const sqliteUserVoiceColumns: Array<[string, string]> = [
+    ['allow_voice_calls', 'INTEGER NOT NULL DEFAULT 1'],
+    ['auto_record_calls', 'INTEGER NOT NULL DEFAULT 1'],
+  ];
+  for (const [column, definition] of sqliteUserVoiceColumns) {
+    if (!userCols.some((c) => c.name === column)) {
+      sqlite.exec(`ALTER TABLE users ADD COLUMN ${column} ${definition};`);
+    }
+  }
 
   const vehicleCols = sqlite.prepare('PRAGMA table_info(vehicles)').all() as Array<{
     name: string;
@@ -607,6 +663,11 @@ function createSqliteDatabase(dbPath: string): Database {
     ['proof_data_url', 'TEXT'],
     ['proof_expires_at', 'TEXT'],
     ['scanner_hash', 'TEXT'],
+    ['call_status', 'TEXT'],
+    ['call_duration_sec', 'INTEGER'],
+    ['call_recording_data_url', 'TEXT'],
+    ['call_recording_mime', 'TEXT'],
+    ['recording_expires_at', 'TEXT'],
   ];
   for (const [column, type] of sqliteAlertVerificationColumns) {
     if (!alertCols.some((c) => c.name === column)) {
@@ -701,10 +762,12 @@ export function isDatabaseUnavailable(err: unknown): boolean {
 }
 
 export const PROOF_TTL_MS = 24 * 60 * 60 * 1000;
+export const CALL_RECORDING_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 /**
- * Purges expired live-camera proof blobs and expired scanner mutes.
- * Safe to run repeatedly; called on startup, hourly, and lazily when reading alerts.
+ * Purges expired live-camera proof blobs, expired call recordings, and expired
+ * scanner mutes. Safe to run repeatedly; called on startup, hourly, and lazily
+ * when reading alerts.
  */
 export async function cleanupExpiredVerificationData(
   db: Database,
@@ -717,6 +780,15 @@ export async function cleanupExpiredVerificationData(
      WHERE proof_data_url IS NOT NULL
        AND proof_expires_at IS NOT NULL
        AND proof_expires_at < ?`,
+    nowIso
+  );
+  await db.run(
+    `UPDATE alerts
+     SET call_recording_data_url = NULL,
+         call_recording_mime = NULL,
+         recording_expires_at = NULL
+     WHERE recording_expires_at IS NOT NULL
+       AND recording_expires_at < ?`,
     nowIso
   );
   await db.run('DELETE FROM blocked_scanners WHERE expires_at <= ?', nowIso);
@@ -761,6 +833,8 @@ export function toOwnerProfile(row: UserRow): OwnerProfile {
     notifyEmail: row.notify_email === 1,
     notifyPush: row.notify_push === 1,
     notifyInApp: row.notify_in_app === 1,
+    allowVoiceCalls: row.allow_voice_calls !== 0,
+    autoRecordCalls: row.auto_record_calls !== 0,
     createdAt: row.created_at,
   };
 }
@@ -790,7 +864,11 @@ export function toOwnerVehicle(row: VehicleRow): OwnerVehicle {
  * STRICT ZERO-PII PUBLIC PROJECTION:
  * Only emits vehicle display attributes. Never emits phone, email, telegramChatId, userId, or full name.
  */
-export function toPublicScanVehicle(vehicle: VehicleRow, ownerName: string): PublicScanVehicle {
+export function toPublicScanVehicle(
+  vehicle: VehicleRow,
+  ownerName: string,
+  allowVoiceCalls = true
+): PublicScanVehicle {
   return {
     publicTag: vehicle.public_tag,
     vehicleLabel: vehicle.vehicle_label,
@@ -805,6 +883,7 @@ export function toPublicScanVehicle(vehicle: VehicleRow, ownerName: string): Pub
     isActive: vehicle.is_active === 1,
     pausedMessage: vehicle.is_active === 1 ? null : vehicle.paused_message,
     requiresLocationMatch: hasParkingSpot(vehicle),
+    allowVoiceCalls: Boolean(allowVoiceCalls),
     presetReasons: PRESET_REASONS.map((r) => ({ ...r })),
   };
 }
@@ -841,6 +920,12 @@ function isProofActive(alert: AlertRow, nowMs: number): boolean {
   return Number.isFinite(expiresMs) && expiresMs > nowMs;
 }
 
+function isRecordingActive(alert: AlertRow, nowMs: number): boolean {
+  if (!alert.call_recording_data_url || !alert.recording_expires_at) return false;
+  const expiresMs = Date.parse(alert.recording_expires_at);
+  return Number.isFinite(expiresMs) && expiresMs > nowMs;
+}
+
 export function toOwnerAlertItem(
   alert: AlertRow,
   vehicle: Pick<VehicleRow, 'vehicle_label' | 'plate_number' | 'public_tag'>,
@@ -868,6 +953,15 @@ export function toOwnerAlertItem(
         : Math.round(Number(distance)),
     hasProof: isProofActive(alert, nowMs),
     proofExpiresAt: alert.proof_expires_at ?? null,
+    callStatus: alert.call_status ?? null,
+    callDurationSec:
+      alert.call_duration_sec === null || alert.call_duration_sec === undefined
+        ? null
+        : Number(alert.call_duration_sec),
+    hasRecording: isRecordingActive(alert, nowMs),
+    recordingExpiresAt: isRecordingActive(alert, nowMs)
+      ? (alert.recording_expires_at ?? null)
+      : null,
     isScannerMuted: Boolean(options.isScannerMuted),
     createdAt: alert.created_at,
     repliedAt: alert.replied_at,

@@ -52,6 +52,11 @@ export const REASON_META: Record<AlertReasonCode, ReasonMeta> = {
     description: 'Send a short note instead',
     urgent: false,
   },
+  voice_call: {
+    label: 'Free private call',
+    description: 'Anonymous in-app voice call request',
+    urgent: true,
+  },
 };
 
 export const FALLBACK_PRESET_REASONS: PresetReasonOption[] = REASON_ORDER.map((code) => ({
