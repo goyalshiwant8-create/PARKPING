@@ -384,17 +384,52 @@ export function CallModal({
       return pc;
     };
 
+function describeCallMicError(error: unknown): string {
+  const err = error as { name?: string; message?: string } | null;
+  const name = typeof err?.name === 'string' ? err.name : '';
+  const message = typeof err?.message === 'string' ? err.message.trim() : '';
+
+  if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+    return 'Microphone permission blocked. Tap the sliders/lock icon next to the URL → Permissions → Microphone → Allow, then try again.';
+  }
+  if (name === 'NotReadableError' || name === 'TrackStartError') {
+    return 'Microphone is currently busy in another app. Close any recording/call app and try again.';
+  }
+  if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+    return 'No microphone was found on this device.';
+  }
+  if (name === 'SecurityError') {
+    return 'Microphone access requires HTTPS in a full browser (Chrome or Safari).';
+  }
+  if (message) {
+    return `Could not start call audio (${name || 'error'}: ${message})`;
+  }
+  return 'Could not access the microphone for this call.';
+}
+
+function getLocalStreamFromBrowser(): Promise<MediaStream> {
+  return navigator.mediaDevices
+    .getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      video: false,
+    })
+    .catch((err: unknown) => {
+      const name = (err as { name?: string } | null)?.name;
+      // Some Android phones reject advanced audio processing constraints.
+      if (name === 'OverconstrainedError' || name === 'TypeError' || name === 'ConstraintNotSatisfiedError') {
+        return navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      }
+      throw err;
+    });
+}
+
     const getLocalStream = (): Promise<MediaStream | null> => {
       if (localStreamRef.current) return Promise.resolve(localStreamRef.current);
       if (mediaPromiseRef.current) return mediaPromiseRef.current;
       if (!navigator.mediaDevices?.getUserMedia) {
         return Promise.reject(new Error('Microphone calls are not supported in this browser.'));
       }
-      mediaPromiseRef.current = navigator.mediaDevices
-        .getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-          video: false,
-        })
+      mediaPromiseRef.current = getLocalStreamFromBrowser()
         .then((stream) => {
           if (disposed) {
             stopMediaStream(stream);
@@ -571,9 +606,9 @@ export function CallModal({
               if (localSdp) {
                 sendSignal({ type: 'offer', sdp: { type: 'offer', sdp: localSdp } });
               }
-            } catch {
+            } catch (err: unknown) {
               if (!disposed && !finished) {
-                finishEnded('Microphone permission is required for calls.');
+                finishEnded(describeCallMicError(err));
               }
             }
           })();
@@ -645,9 +680,9 @@ export function CallModal({
           if (!local || disposed || finished) return;
           ensurePeerConnection();
           maybeStartRecording();
-        } catch {
+        } catch (err: unknown) {
           if (!disposed && !finished) {
-            finishEnded('Microphone permission is required for calls.');
+            finishEnded(describeCallMicError(err));
           }
         }
       })();
